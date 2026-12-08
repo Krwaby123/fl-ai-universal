@@ -22,23 +22,27 @@
 | 你的当前需求（任意新项目 / 空项目 / 游戏 / 工具通用） | 直接动作 | 说明 |
 | :--- | :--- | :--- |
 | **省 Token 看工作区改动 / 跨模型交接现状** | `python -X utf8 scripts/safe_diff.py --repo <目标仓路径>` | 只读不碰暂存区（不提前 `git add`），涵盖修改与 `??` 新建文件，12 KB 硬封顶，万行大文件自动熔断保留 hunk 索引 |
-| **给新项目放极简行为宪法** | 复制根目录 [AGENTS.md](AGENTS.md) 到目标项目根目录 | 仅 6 条通用红线，零数据库/业务废话 |
+| **给新项目放极简行为宪法** | 复制根目录 [AGENTS.md](AGENTS.md) 到目标项目根目录 | 仅 7 条通用红线（含人脑防黑盒双路口），零数据库/业务废话 |
+| **防止“AI 全包实现、人一知半解”** | 复制 [skills/human-sync-gate/SKILL.md](skills/human-sync-gate/SKILL.md) 到 `~/.agents/skills/human-sync-gate/` | 寄生开工签字与封单两路口，用 15 秒一键选择题替代反人性的长文档与课后复盘 |
 | **开启多模型协同联调（Gemini ↔ GPT → DeepSeek）** | 按需点读 [multi-agent.md](multi-agent.md) | 日常单模型小改不预读；含「负责人提前拍板直通」低耗同步规则 |
 | **需要做企业级后端/数据库/多需求长周期业务研发** | 前往姐妹仓 `fl-ai-business` | 包含需求四件套、热冷台账、`Stop` 文档同步钩子、发版批次规范与 Java/SQL 静态守卫 |
 
 ---
 
-## 仓库极简结构（全仓仅 6 个核心文件）
+## 仓库极简结构（全仓仅 7 个核心文件）
 
 ```text
 fl-ai-universal/
-├── README.md                 # 本文件：仓库初衷与 AI 20 秒按需导航
-├── AGENTS.md                 # 全领域通用极简 AI 行为红线模板（复制到任意项目根目录）
-├── multi-agent.md            # 去业务化的通用多模型协同评审与编码规范（按需冷区）
+├── README.md                              # 本文件：仓库初衷与 AI 20 秒按需导航
+├── AGENTS.md                              # 全领域通用极简 AI 行为红线模板（复制到任意项目根目录）
+├── multi-agent.md                         # 去业务化的通用多模型协同评审与编码规范（按需冷区）
+├── skills/
+│   └── human-sync-gate/
+│       └── SKILL.md                       # 跨领域人脑防黑盒双路口 Skill（复制到 ~/.agents/skills/ 全局生效）
 └── scripts/
-    ├── README.md             # safe_diff.py 命令速查、防误伤规则与可选配置
-    ├── safe_diff.py          # 跨任意 Git 仓库只读上下文预算守卫（零三方依赖 Python 3）
-    └── test_safe_diff.py     # 12 项真实临时 Git 仓库自动化单元测试
+    ├── README.md                          # safe_diff.py 命令速查、防误伤规则与可选配置
+    ├── safe_diff.py                       # 跨任意 Git 仓库只读上下文预算守卫（零三方依赖 Python 3）
+    └── test_safe_diff.py                  # 12 项真实临时 Git 仓库自动化单元测试
 ```
 
 ---
