@@ -1,6 +1,28 @@
-# `safe_diff.py` — 跨任意仓库只读上下文预算守卫
+# `fl-ai-universal` 脚本速查（`setup_project.py` & `safe_diff.py`）
 
-> 核心原则：**凡是能用脚本物理截断和过滤的上下文风险，就不要靠大段文档叮嘱 AI 自觉。**
+> 核心原则：**凡是能用脚本确定性安装或物理截断的事项，就不要靠大段文档叮嘱 AI 自觉。**
+
+---
+
+## 一、`setup_project.py` — 任意项目按需一键接入（项目级，零全局污染）
+
+| 场景 | 自动动作 |
+|---|---|
+| 目标项目无 `AGENTS.md` | 复制 `AGENTS.md` 并自动填入本机 `fl-ai-universal` 路径（`--portable` 可保留占位符） |
+| 目标项目**已有 `AGENTS.md`** | **绝不覆盖原内容**，在末尾用分割线 `---` + 日期 + `fl-ai-universal` 注释起止块安全追加（重复运行幂等） |
+| 项目级 Skill | 自动写入 `<target>/.agents/skills/human-sync-gate/SKILL.md`，**不修改全局 `~/.agents` / `~/.codex`** |
+| 多人团队 Git 仓不想提交本地配置 | 附加 `--exclude-local-git` 仅写入本机 `.git/info/exclude`，不动共享 `.gitignore` |
+
+```bash
+python -X utf8 scripts/setup_project.py --target /path/to/your-project --dry-run
+python -X utf8 scripts/setup_project.py --target /path/to/your-project
+python -X utf8 -m unittest scripts/test_setup_project.py -v
+```
+
+---
+
+## 二、`safe_diff.py` — 跨任意仓库只读上下文预算守卫
+
 > **零三方依赖（纯 Python 3 标准库）、支持 `--repo <目标目录>` 跨任意 Git 仓库调用、全程严格只读绝不触碰暂存区（不提前 `git add`）。**
 
 ---
