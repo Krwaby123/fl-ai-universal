@@ -62,3 +62,9 @@ python -X utf8 scripts/safe_diff.py --repo /path/to/any-repo --file path/to/huge
 # 4. 运行 safe_diff 自动化单元测试
 python -X utf8 -m unittest scripts/test_safe_diff.py -v
 ```
+
+---
+
+## License
+
+[MIT](LICENSE) © Krwaby123
