@@ -22,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -90,6 +91,88 @@ CONFIG_NAMES = {
 }
 DOC_EXTS = {".md", ".rst", ".txt", ".adoc"}
 
+# Office / document binaries keep metadata rows in NON-GIT mode (never silently dropped).
+OFFICE_NON_GIT_EXTS = {".docx", ".xlsx", ".xls", ".doc", ".pptx", ".ppt", ".pdf"}
+
+# Windows reparse/offline attribute flags (used to skip junctions, links and cloud placeholders).
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+FILE_ATTRIBUTE_OFFLINE = 0x1000
+FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
+_UNSAFE_ATTR_MASK = (
+    FILE_ATTRIBUTE_REPARSE_POINT
+    | FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+)
+
+DEFAULT_SCAN_MAX_ENTRIES = 2000
+DEFAULT_SCAN_MAX_DEPTH = 8
+DEFAULT_SCAN_MAX_SECONDS = 5.0
+
+
+class GitCommandError(RuntimeError):
+    """Raised when a *required* read-only Git query fails (must never be masked as Clean)."""
+
+
+@dataclass
+class GitProbeResult:
+    status: str  # OK | NO_GIT_CLI | NOT_A_REPO | UNREADABLE
+    repo_root: Path | None = None
+    info_exclude: Path | None = None
+    reason: str | None = None
+
+
+@dataclass
+class ScanBudget:
+    max_entries: int = DEFAULT_SCAN_MAX_ENTRIES
+    max_depth: int = DEFAULT_SCAN_MAX_DEPTH
+    max_seconds: float = DEFAULT_SCAN_MAX_SECONDS
+    seen_entries: int = 0
+    skipped_unreadable: int = 0
+    skipped_special: int = 0
+    hit_entry_cap: bool = False
+    hit_depth_cap: bool = False
+    hit_time_cap: bool = False
+    started_at: float = field(default_factory=time.monotonic)
+    filtered: dict[str, int] = field(default_factory=dict)
+
+    def over_time(self) -> bool:
+        if time.monotonic() - self.started_at > self.max_seconds:
+            self.hit_time_cap = True
+            return True
+        return False
+
+    def add_filtered(self, kind: str, count: int = 1) -> None:
+        self.filtered[kind] = self.filtered.get(kind, 0) + count
+
+    @property
+    def partial(self) -> bool:
+        return bool(
+            self.hit_entry_cap
+            or self.hit_depth_cap
+            or self.hit_time_cap
+            or self.skipped_unreadable > 0
+            or self.skipped_special > 0
+        )
+
+
+@dataclass
+class DiskItem:
+    rel_path: str
+    is_dir: bool = False
+    size: int | None = None
+    mtime: float | None = None
+    office: bool = False
+    skip_reason: str | None = None
+    collapsed_count: int | None = None
+
+
+@dataclass
+class ScanState:
+    partial: bool = False
+    budget: ScanBudget = field(default_factory=lambda: ScanBudget())
+
 
 @dataclass
 class ChangeEntry:
@@ -147,40 +230,326 @@ def load_config(repo_root: Path | None) -> Config:
     return cfg
 
 
-def run_git(repo_root: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
-    cmd = ["git", "-c", "core.quotepath=false", *args]
+def run_git(
+    repo_root: Path, args: list[str], *, text: bool = True, timeout: float = 15.0
+) -> subprocess.CompletedProcess:
+    """Run a strictly read-only Git command; convert launch/timeout failures to GitCommandError."""
+    cmd = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotepath=false",
+        *args,
+    ]
+    kwargs: dict = {"cwd": str(repo_root), "capture_output": True, "check": False, "timeout": timeout}
     if text:
-        return subprocess.run(
+        kwargs.update(text=True, encoding="utf-8", errors="replace")
+    try:
+        return subprocess.run(cmd, **kwargs)
+    except FileNotFoundError as exc:
+        raise GitCommandError("git executable not found on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GitCommandError(f"git {args[0]} timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise GitCommandError(f"failed to launch git {args[0]}: {exc}") from exc
+
+
+def _norm_path(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def _git_ceiling_dirs() -> set[str]:
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    out: set[str] = set()
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        out.add(_norm_path(Path(part)))
+    return out
+
+
+def _dotgit_marker(directory: Path) -> tuple[bool, bool]:
+    """Return (has_git_marker, unreadable) for `directory/.git` without following symlinks."""
+    try:
+        dotgit = directory / ".git"
+        if dotgit.is_symlink() or dotgit.exists():
+            return True, False
+        return False, False
+    except OSError:
+        return False, True
+
+
+def probe_git_repo(start_dir: Path, timeout: float = 5.0) -> GitProbeResult:
+    """Single-shot read-only repository probe that never masks a broken repo as NOT_A_REPO."""
+    cmd = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "rev-parse",
+        "--show-toplevel",
+        "--path-format=absolute",
+        "--git-path",
+        "info/exclude",
+    ]
+    try:
+        res = subprocess.run(
             cmd,
-            cwd=str(repo_root),
+            cwd=str(start_dir),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
             check=False,
         )
-    return subprocess.run(
-        cmd,
-        cwd=str(repo_root),
-        capture_output=True,
-        check=False,
-    )
+    except FileNotFoundError:
+        return GitProbeResult("NO_GIT_CLI", reason="git executable not found on PATH")
+    except subprocess.TimeoutExpired:
+        return GitProbeResult("UNREADABLE", reason="git rev-parse timed out")
+    except OSError as exc:
+        return GitProbeResult("UNREADABLE", reason=f"git rev-parse failed: {exc}")
+
+    if res.returncode == 0:
+        lines = [ln for ln in (res.stdout or "").splitlines()]
+        if not lines or not lines[0].strip():
+            return GitProbeResult("UNREADABLE", reason="empty rev-parse output")
+        repo_root = Path(lines[0].strip())
+        info_exclude = None
+        if len(lines) > 1 and lines[1].strip():
+            info_exclude = Path(lines[1].strip())
+        # From start_dir up to (excluding) repo_root: any Git-skipped .git marker is unsafe.
+        root_norm = _norm_path(repo_root)
+        cur = start_dir
+        while True:
+            if _norm_path(cur) == root_norm:
+                break
+            has_marker, unreadable = _dotgit_marker(cur)
+            if unreadable:
+                return GitProbeResult(
+                    "UNREADABLE", repo_root, info_exclude, reason=f"cannot inspect {cur}"
+                )
+            if has_marker:
+                return GitProbeResult(
+                    "UNREADABLE",
+                    repo_root,
+                    info_exclude,
+                    reason=f"Git-skipped .git marker at {cur / '.git'}",
+                )
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return GitProbeResult("OK", repo_root=repo_root, info_exclude=info_exclude)
+
+    stderr = res.stderr or ""
+    if "not a git repository" not in stderr.lower():
+        return GitProbeResult("UNREADABLE", reason=stderr.strip() or "git rev-parse failed")
+
+    # `not a git repository`: walk start_dir and all ancestors for a broken/skipped .git marker.
+    ceilings = _git_ceiling_dirs()
+    cur = start_dir
+    while True:
+        if _norm_path(cur) in ceilings:
+            break
+        has_marker, unreadable = _dotgit_marker(cur)
+        if unreadable:
+            return GitProbeResult("UNREADABLE", reason=f"cannot inspect {cur}")
+        if has_marker:
+            return GitProbeResult("UNREADABLE", reason=f"broken .git marker at {cur / '.git'}")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return GitProbeResult("NOT_A_REPO", reason="not a git repository")
 
 
 def find_git_root(start_dir: Path) -> Path | None:
-    res = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=str(start_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if res.returncode != 0:
-        return None
-    out = res.stdout.strip()
-    return Path(out) if out else None
+    """Compatibility wrapper: return repo root only when probe reports a clean OK."""
+    res = probe_git_repo(start_dir)
+    return res.repo_root if res.status == "OK" else None
+
+
+def _check_unsafe_entry(path_or_entry) -> str | None:
+    """Return a skip reason for symlinks/junctions/offline placeholders, else None."""
+    try:
+        if isinstance(path_or_entry, os.DirEntry):
+            if path_or_entry.is_symlink():
+                return "SYMLINK"
+            st = path_or_entry.stat(follow_symlinks=False)
+        else:
+            if Path(path_or_entry).is_symlink():
+                return "SYMLINK"
+            st = os.stat(path_or_entry, follow_symlinks=False)
+    except OSError:
+        return "UNREADABLE"
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+        return "REPARSE-POINT"
+    if attrs & (
+        FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    ):
+        return "OFFLINE"
+    return None
+
+
+def _is_nongit_binary(name: str) -> bool:
+    low = name.lower()
+    return any(low.endswith(suffix) for suffix in BINARY_AND_MINIFIED_SUFFIXES)
+
+
+def _matches_extra_globs(rel_path: str, is_dir: bool, patterns: list[str]) -> bool:
+    name = rel_path.rsplit("/", 1)[-1]
+    for raw in patterns:
+        pat = raw.strip()
+        if not pat:
+            continue
+        dir_only = pat.endswith("/")
+        clean = pat.rstrip("/")
+        if dir_only and not is_dir:
+            continue
+        if "/" in clean:
+            if fnmatch.fnmatch(rel_path, clean) or rel_path == clean or rel_path.startswith(clean + "/"):
+                return True
+        else:
+            if fnmatch.fnmatch(name, clean) or fnmatch.fnmatch(rel_path, clean):
+                return True
+    return False
+
+
+def _scan_dir(
+    abs_dir: Path,
+    base_rel: str,
+    cfg: Config,
+    budget: ScanBudget,
+    out: list[DiskItem],
+    depth: int,
+    *,
+    ignore_patterns: list[str] | None = None,
+    no_filter: bool = False,
+    emit_skips: bool = True,
+    raise_on_root_error: bool = False,
+) -> None:
+    """Shared bounded `os.scandir` walker (NON-GIT listing + untracked-dir expansion)."""
+    if depth > budget.max_depth:
+        budget.hit_depth_cap = True
+        out.append(DiskItem(rel_path=base_rel, is_dir=True, skip_reason="[SCAN-TRUNCATED-DEPTH]"))
+        return
+
+    files: list[tuple[str, str, os.stat_result]] = []
+    subdirs: list[tuple[Path, str]] = []
+    scan_error: OSError | None = None
+    try:
+        with os.scandir(abs_dir) as it:
+            for entry in it:
+                if budget.seen_entries >= budget.max_entries:
+                    budget.hit_entry_cap = True
+                    break
+                if budget.over_time():
+                    break
+                budget.seen_entries += 1
+                rel = f"{base_rel}/{entry.name}" if base_rel else entry.name
+                unsafe = _check_unsafe_entry(entry)
+                if unsafe:
+                    budget.skipped_special += 1
+                    if emit_skips:
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            is_dir = False
+                        out.append(DiskItem(rel_path=rel, is_dir=is_dir, skip_reason=f"[SKIPPED/{unsafe}]"))
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    budget.skipped_unreadable += 1
+                    continue
+                if not no_filter and ignore_patterns and _matches_extra_globs(rel, is_dir, ignore_patterns):
+                    budget.add_filtered("ignored")
+                    if emit_skips:
+                        out.append(DiskItem(rel_path=rel, is_dir=is_dir, skip_reason="IGNORED(extra_ignore_globs)"))
+                    continue
+                if is_dir:
+                    if not no_filter and entry.name.lower() in NOISE_DIR_NAMES:
+                        budget.add_filtered("noise-dir")
+                        if emit_skips:
+                            out.append(DiskItem(rel_path=rel, is_dir=True, skip_reason=f"NOISE-DIR({entry.name})"))
+                    else:
+                        subdirs.append((Path(entry.path), rel))
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    budget.skipped_unreadable += 1
+                    continue
+                files.append((entry.name, rel, st))
+    except (PermissionError, OSError) as exc:
+        if raise_on_root_error and depth == 0:
+            raise
+        scan_error = exc
+        budget.skipped_unreadable += 1
+
+    if len(files) > cfg.max_untracked_per_dir:
+        out.append(
+            DiskItem(
+                rel_path=base_rel,
+                is_dir=True,
+                skip_reason=f"COLLAPSED({len(files)} untracked files > {cfg.max_untracked_per_dir})",
+                collapsed_count=len(files),
+            )
+        )
+    else:
+        for name, rel, st in files:
+            low = name.lower()
+            if not no_filter and low in LOCK_FILENAMES:
+                budget.add_filtered("lockfile")
+                if emit_skips:
+                    out.append(DiskItem(rel_path=rel, size=st.st_size, mtime=st.st_mtime, skip_reason="LOCKFILE"))
+                continue
+            if Path(name).suffix.lower() in OFFICE_NON_GIT_EXTS:
+                out.append(DiskItem(rel_path=rel, size=st.st_size, mtime=st.st_mtime, office=True))
+                continue
+            if not no_filter and _is_nongit_binary(name):
+                budget.add_filtered("binary")
+                if emit_skips:
+                    out.append(
+                        DiskItem(rel_path=rel, size=st.st_size, mtime=st.st_mtime, skip_reason="BINARY/MINIFIED")
+                    )
+                continue
+            out.append(DiskItem(rel_path=rel, size=st.st_size, mtime=st.st_mtime))
+
+    if scan_error is not None:
+        out.append(DiskItem(rel_path=base_rel, is_dir=True, skip_reason="[SKIPPED/UNREADABLE]"))
+        return
+
+    for sub_path, rel in subdirs:
+        if budget.hit_entry_cap or budget.hit_time_cap:
+            break
+        if budget.seen_entries >= budget.max_entries:
+            budget.hit_entry_cap = True
+            break
+        if budget.over_time():
+            break
+        _scan_dir(
+            sub_path,
+            rel,
+            cfg,
+            budget,
+            out,
+            depth + 1,
+            ignore_patterns=ignore_patterns,
+            no_filter=no_filter,
+            emit_skips=emit_skips,
+            raise_on_root_error=False,
+        )
 
 
 def has_git_head(repo_root: Path) -> bool:
@@ -297,75 +666,88 @@ def inspect_disk_file(abs_path: Path) -> tuple[int | None, bool, int | None, boo
 def expand_untracked_dir(
     repo_root: Path,
     dir_rel: str,
-    max_per_dir: int,
-    extra_globs: list[str],
+    cfg: Config,
     no_filter: bool,
+    scan_state: "ScanState",
 ) -> list[ChangeEntry]:
-    """Walk an untracked directory safely, pruning noise dirs and collapsing oversized dirs."""
+    """Expand an untracked directory with the shared bounded scandir walker.
+
+    Never silently drops an unreadable/over-budget directory: an explicit marker entry is kept
+    and Scan is flagged PARTIAL so the report can never masquerade as Clean.
+    """
     clean_dir = normalize_rel_path(dir_rel).rstrip("/")
     if not no_filter:
-        noise = check_noise_path(clean_dir, extra_globs)
+        noise = check_noise_path(clean_dir, cfg.extra_ignore_globs)
         if noise:
             return [ChangeEntry(path=clean_dir + "/", status="??", skip_reason=noise)]
 
     abs_dir = repo_root / clean_dir
+    unsafe = _check_unsafe_entry(abs_dir)
+    if unsafe:
+        scan_state.partial = True
+        return [ChangeEntry(path=clean_dir + "/", status="??", skip_reason=f"[SKIPPED/{unsafe}]")]
+
     if not abs_dir.is_dir():
-        return []
+        scan_state.partial = True
+        return [ChangeEntry(path=clean_dir + "/", status="??", skip_reason="[SKIPPED/UNREADABLE]")]
 
-    results: list[ChangeEntry] = []
-    per_dir_files: dict[str, list[str]] = {}
-    collapsed_dirs: dict[str, int] = {}
+    budget = scan_state.budget
+    items: list[DiskItem] = []
+    _scan_dir(
+        abs_dir,
+        "",
+        cfg,
+        budget,
+        items,
+        0,
+        ignore_patterns=list(cfg.extra_ignore_globs),
+        no_filter=no_filter,
+        emit_skips=True,
+    )
 
-    for root, dirs, files in os.walk(abs_dir):
-        rel_root = normalize_rel_path(os.path.relpath(root, repo_root))
-        if rel_root == ".":
-            rel_root = ""
-        # Prune noise subdirs in-place so os.walk never enters node_modules/dist/etc.
-        pruned: list[str] = []
-        for d in sorted(dirs):
-            d_rel = f"{rel_root}/{d}" if rel_root else d
-            if not no_filter and d.lower() in NOISE_DIR_NAMES:
-                results.append(
-                    ChangeEntry(path=d_rel + "/", status="??", skip_reason=f"NOISE-DIR({d})")
-                )
-            else:
-                pruned.append(d)
-        dirs[:] = pruned
-
-        if len(files) > max_per_dir:
-            folder_key = (rel_root or clean_dir).rstrip("/") + "/"
-            collapsed_dirs[folder_key] = len(files)
-            continue
-
-        for fname in sorted(files):
-            f_rel = f"{rel_root}/{fname}" if rel_root else fname
-            per_dir_files.setdefault(rel_root, []).append(f_rel)
-
-    for folder_key, count in sorted(collapsed_dirs.items()):
-        results.append(
+    entries: list[ChangeEntry] = []
+    for item in items:
+        if item.rel_path:
+            path = f"{clean_dir}/{item.rel_path}"
+        else:
+            path = clean_dir
+        if item.is_dir and not path.endswith("/"):
+            path += "/"
+        entries.append(
             ChangeEntry(
-                path=folder_key,
+                path=path,
                 status="??",
-                skip_reason=f"COLLAPSED({count} untracked files > {max_per_dir})",
-                collapsed_count=count,
-                priority=3,
+                skip_reason=item.skip_reason,
+                collapsed_count=item.collapsed_count,
+                priority=3 if item.collapsed_count is not None else 0,
             )
         )
 
-    for _parent, flist in sorted(per_dir_files.items()):
-        for f_rel in flist:
-            results.append(ChangeEntry(path=f_rel, status="??"))
-    return results
+    if budget.partial:
+        scan_state.partial = True
+        if (budget.hit_entry_cap or budget.hit_time_cap) or not any(e.skip_reason is None for e in entries):
+            entries.append(
+                ChangeEntry(path=clean_dir + "/", status="??", skip_reason="[SCAN-TRUNCATED]")
+            )
+
+    if not entries:
+        scan_state.partial = True
+        entries.append(
+            ChangeEntry(path=clean_dir + "/", status="??", skip_reason="[SKIPPED/UNREADABLE]")
+        )
+    return entries
 
 
 def parse_git_status_porcelain_z(
     repo_root: Path,
     cfg: Config,
     no_filter: bool,
+    scan_state: ScanState,
 ) -> list[ChangeEntry]:
     res = run_git(repo_root, ["status", "--porcelain=v1", "-z", "-unormal"], text=False)
     if res.returncode != 0:
-        return []
+        detail = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise GitCommandError(f"git status failed (exit {res.returncode}): {detail}")
     raw = res.stdout
     if not raw:
         return []
@@ -391,13 +773,7 @@ def parse_git_status_porcelain_z(
         if xy == "??":
             if path.endswith("/"):
                 entries.extend(
-                    expand_untracked_dir(
-                        repo_root,
-                        path,
-                        cfg.max_untracked_per_dir,
-                        cfg.extra_ignore_globs,
-                        no_filter,
-                    )
+                    expand_untracked_dir(repo_root, path, cfg, no_filter, scan_state)
                 )
             else:
                 entries.append(ChangeEntry(path=path, status="??"))
@@ -457,12 +833,15 @@ def collect_numstat(repo_root: Path, base_spec: str | None) -> dict[str, tuple[i
     if base_spec is None:
         if not has_git_head(repo_root):
             return {}
-        args = ["diff", "HEAD", "--numstat", "-z", "--ignore-cr-at-eol"]
+        args = ["diff", "HEAD", "--numstat", "-z", "--ignore-cr-at-eol", "--no-ext-diff", "--no-textconv"]
     else:
-        args = ["diff", base_spec, "--numstat", "-z", "--ignore-cr-at-eol"]
+        args = ["diff", base_spec, "--numstat", "-z", "--ignore-cr-at-eol", "--no-ext-diff", "--no-textconv"]
 
     res = run_git(repo_root, args, text=False)
-    if res.returncode != 0 or not res.stdout:
+    if res.returncode != 0:
+        detail = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise GitCommandError(f"git diff --numstat failed (exit {res.returncode}): {detail}")
+    if not res.stdout:
         return {}
 
     out: dict[str, tuple[int | None, int | None, bool]] = {}
@@ -497,8 +876,15 @@ def collect_numstat(repo_root: Path, base_spec: str | None) -> dict[str, tuple[i
 
 def collect_base_range_entries(repo_root: Path, base_spec: str) -> list[ChangeEntry]:
     """Collect entries for `--base <ref>` or `--base A..B` using `git diff --name-status -z`."""
-    res = run_git(repo_root, ["diff", base_spec, "--name-status", "-z"], text=False)
-    if res.returncode != 0 or not res.stdout:
+    res = run_git(
+        repo_root,
+        ["diff", base_spec, "--name-status", "-z", "--no-ext-diff", "--no-textconv"],
+        text=False,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise GitCommandError(f"git diff --name-status failed (exit {res.returncode}): {detail}")
+    if not res.stdout:
         return []
     tokens = res.stdout.split(b"\x00")
     entries: list[ChangeEntry] = []
@@ -592,7 +978,7 @@ def get_tracked_diff(
     *,
     ignore_all_space: bool = False,
 ) -> str:
-    diff_flags = ["--ignore-cr-at-eol", "-U3"]
+    diff_flags = ["--ignore-cr-at-eol", "-U3", "--no-ext-diff", "--no-textconv"]
     if ignore_all_space:
         diff_flags.append("-w")
     if base_spec is None:
@@ -601,7 +987,8 @@ def get_tracked_diff(
         args = ["diff", base_spec, *diff_flags, "--", rel_path]
     res = run_git(repo_root, args, text=True)
     if res.returncode != 0:
-        return ""
+        detail = (res.stderr or "").strip()
+        raise GitCommandError(f"git diff failed (exit {res.returncode}): {detail}")
     return res.stdout
 
 
@@ -878,9 +1265,12 @@ def handle_single_file_mode(
             f" (total: {'?' if capped else total_lines}, {format_size(size)}){clamped_note} ===\n"
         )
         budget = max(256, cfg.max_bytes - len(header.encode("utf-8")) - 128)
-        lines_out, last_read, hit_cap, has_more = read_file_lines_ranged(
-            abs_path, start, clamped_end, budget
-        )
+        try:
+            lines_out, last_read, hit_cap, has_more = read_file_lines_ranged(
+                abs_path, start, clamped_end, budget
+            )
+        except (PermissionError, OSError) as exc:
+            return 2, f"[ERROR] Cannot read file {rel_path}: {exc}\n"
         body = "\n".join(lines_out)
         footer = ""
         if hit_cap or has_more or clamped_end < end:
@@ -895,6 +1285,9 @@ def handle_single_file_mode(
     # Without --lines: if inside a Git repo and the file has a tracked diff, show its diff first.
     if repo_root is not None and (base_spec is not None or has_git_head(repo_root)):
         diff_text = get_tracked_diff(repo_root, rel_path, base_spec, ignore_all_space=False)
+        if not diff_text.strip() and base_spec is not None:
+            # Explicit --base with zero changes: never fall back to reading the on-disk file.
+            return 0, f"=== DIFF {rel_path} (base={base_spec}) [NO-CHANGES] ===\n"
         if diff_text.strip():
             indent_sensitive = is_indent_sensitive(rel_path)
             used_w = False
@@ -973,6 +1366,7 @@ def build_report(
     include_deleted: bool,
     cfg: Config,
     repo_arg: str | None,
+    scan_state: ScanState,
 ) -> str:
     is_range = base_spec is not None and ".." in base_spec
     has_head_commit = has_git_head(repo_root)
@@ -981,7 +1375,7 @@ def build_report(
         assert base_spec is not None
         entries = collect_base_range_entries(repo_root, base_spec)
     else:
-        entries = parse_git_status_porcelain_z(repo_root, cfg, no_filter)
+        entries = parse_git_status_porcelain_z(repo_root, cfg, no_filter, scan_state)
         if base_spec is not None:
             # Merge tracked diffs relative to --base <ref> with working tree untracked files.
             base_entries = collect_base_range_entries(repo_root, base_spec)
@@ -991,9 +1385,22 @@ def build_report(
     numstat = collect_numstat(repo_root, base_spec)
     entries = enrich_entries(repo_root, entries, numstat, cfg, no_filter, include_deleted)
 
+    scan_tag = "PARTIAL" if (scan_state.partial or scan_state.budget.partial) else "COMPLETE"
+    status_line = (
+        f"[safe_diff] Mode=GIT Scan={scan_tag} Diff=AVAILABLE Budget={cfg.max_bytes}\n"
+    )
+
     if not entries:
+        if scan_tag == "PARTIAL":
+            return (
+                status_line
+                + "[safe_diff] [SCAN-PARTIAL] Untracked scan truncated/unreadable; cannot declare repository Clean.\n"
+            )
         scope = f"base={base_spec}" if base_spec else "working tree"
-        return f"[safe_diff] Clean ({scope}): 0 changed or untracked files.\n"
+        return (
+            status_line
+            + f"[safe_diff] Clean ({scope}): 0 changed or untracked files.\n"
+        )
 
     # Pre-render sections so dynamic skips (e.g. WHITESPACE-ONLY) reflect accurately in the manifest!
     rendered: list[tuple[ChangeEntry, str, str]] = []
@@ -1026,7 +1433,7 @@ def build_report(
     for e in entries:
         header_lines.append(format_manifest_line(e))
 
-    manifest_text = "\n".join(header_lines) + "\n"
+    manifest_text = status_line + "\n".join(header_lines) + "\n"
     if stat_only:
         return cap_utf8_output(manifest_text, cfg.max_bytes)
 
@@ -1068,6 +1475,142 @@ def build_report(
     return cap_utf8_output("".join(output_parts), cfg.max_bytes)
 
 
+def _is_fs_or_unc_root(path: Path) -> str | None:
+    try:
+        if path.parent == path:
+            return "filesystem/UNC root"
+    except Exception:
+        pass
+    if len(path.parts) <= 1:
+        return "filesystem/UNC root"
+    return None
+
+
+def _fmt_mtime(mtime: float | None) -> str:
+    if mtime is None:
+        return "?"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+
+
+def _emit_stdout(text: str, max_bytes: int) -> None:
+    normalized = text.replace("\r\n", "\n")
+    final = cap_utf8_output(normalized, max_bytes)
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(final.encode("utf-8"))
+        buf.flush()
+    else:
+        sys.stdout.write(final)
+
+
+def validate_base_ref(repo_root: Path, base_spec: str) -> tuple[bool, str]:
+    """Verify every non-empty endpoint of a ref/range before touching the working tree."""
+    if "..." in base_spec:
+        left, right = base_spec.split("...", 1)
+        refs = [r.strip() for r in (left, right) if r.strip()]
+    elif ".." in base_spec:
+        left, right = base_spec.split("..", 1)
+        refs = [r.strip() for r in (left, right) if r.strip()]
+    else:
+        refs = [base_spec.strip()] if base_spec.strip() else []
+    if not refs:
+        return False, f"Invalid Git ref: {base_spec!r}"
+    for ref in refs:
+        res = run_git(repo_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
+        if res.returncode != 0:
+            return False, f"Unknown Git ref: {ref}"
+    return True, ""
+
+
+def build_non_git_report(
+    target_dir: Path,
+    cfg: Config,
+    recent_minutes: int | None,
+    repo_arg: str | None,
+    no_filter: bool = False,
+) -> tuple[int, str]:
+    root_err = _is_fs_or_unc_root(target_dir)
+    if root_err:
+        return 2, f"[ERROR] Refusing to scan {root_err}: {target_dir} (pass a concrete subdirectory).\n"
+    unsafe = _check_unsafe_entry(target_dir)
+    if unsafe:
+        return 2, f"[ERROR] Target is a link/offline placeholder [{unsafe}]: {target_dir}\n"
+
+    budget = ScanBudget()
+    items: list[DiskItem] = []
+    # Strictly metadata-only scan: never open/read file bodies (such as .gitignore) inside target_dir.
+    ignore_patterns = [] if no_filter else list(cfg.extra_ignore_globs)
+    try:
+        _scan_dir(
+            target_dir,
+            "",
+            cfg,
+            budget,
+            items,
+            0,
+            ignore_patterns=ignore_patterns,
+            no_filter=no_filter,
+            emit_skips=False,
+            raise_on_root_error=True,
+        )
+    except (PermissionError, OSError) as exc:
+        return 2, f"[ERROR] Cannot read target directory {target_dir}: {exc}\n"
+
+    markers = [it for it in items if it.mtime is None]
+    regular = [it for it in items if it.mtime is not None]
+    if recent_minutes is not None:
+        cutoff = time.time() - recent_minutes * 60.0
+        regular = [it for it in regular if (it.mtime or 0.0) >= cutoff]
+    regular.sort(key=lambda it: (it.mtime or 0.0, it.rel_path), reverse=True)
+    items = markers + regular
+
+    scan_tag = "PARTIAL" if budget.partial else "COMPLETE"
+    lines = [
+        f"[safe_diff] Mode=NON-GIT Scan={scan_tag} Diff=UNAVAILABLE Budget={cfg.max_bytes}",
+        f"[safe_diff] Dir: {target_dir.name} | Scope: filesystem scan (sorted by recent mtime, read-only metadata) | Budget: {format_size(cfg.max_bytes)}",
+        "说明: 非 Git 目录仅按修改时间倒序列出实际扫描到的文件元数据（不读正文、不数行，无法计算逐行 diff）；",
+        f"钻取示例: {build_drill_cmd('<path>', '1:120', repo_arg)}",
+        "Manifest:",
+    ]
+    if budget.partial:
+        bits = []
+        if budget.hit_entry_cap:
+            bits.append("entry-cap")
+        if budget.hit_depth_cap:
+            bits.append("depth-cap")
+        if budget.hit_time_cap:
+            bits.append("time-cap")
+        if budget.skipped_unreadable:
+            bits.append(f"unreadable={budget.skipped_unreadable}")
+        if budget.skipped_special:
+            bits.append(f"links/offline={budget.skipped_special}")
+        lines.append(
+            "[SCAN-PARTIAL] truncated by: "
+            + (", ".join(bits) or "unreadable/links")
+            + ". Ordering and counts cover only the scanned subset; drill down with --file --lines for exact content."
+        )
+    if recent_minutes is not None:
+        lines.append(
+            f"[RECENT] only entries modified within the last {recent_minutes} minute(s), sorted by mtime desc; "
+            "coverage limited to the scanned subset."
+        )
+    if budget.filtered:
+        parts = [f"{kind}={count}" for kind, count in sorted(budget.filtered.items())]
+        lines.append(
+            "[FILTERED] " + ", ".join(parts) + " (noise dirs / lockfiles / binaries / extra_ignore_globs dropped)"
+        )
+    if not items:
+        lines.append("  (no scannable files)")
+    for it in items:
+        path = it.rel_path + ("/" if it.is_dir else "")
+        if it.skip_reason:
+            lines.append(f"  {it.skip_reason} {path}")
+            continue
+        tag = " [OFFICE/DOC]" if it.office else ""
+        lines.append(f"  F {path} ({format_size(it.size)}, {_fmt_mtime(it.mtime)}){tag}")
+    return 0, cap_utf8_output("\n".join(lines) + "\n", cfg.max_bytes)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Context-budgeted, read-only Git diff & file preview tool for AI workflows."
@@ -1083,14 +1626,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-file-lines", type=int, default=None, help=f"Per-file line cap (default: {DEFAULT_MAX_FILE_LINES})")
     parser.add_argument("--max-new-bytes", type=int, default=None, help=f"Untracked file raw byte cap (default: {DEFAULT_MAX_NEW_BYTES})")
     parser.add_argument("--max-untracked-per-dir", type=int, default=None, help=f"Collapse dir with >N untracked files (default: {DEFAULT_MAX_UNTRACKED_PER_DIR})")
+    parser.add_argument("--recent-minutes", type=int, default=None, help="NON-GIT mode: only show entries modified within the last N minutes")
     args = parser.parse_args(argv)
 
-    target_dir = Path(args.repo).resolve()
-    if not target_dir.exists():
-        sys.stderr.write(f"[ERROR] Path does not exist: {target_dir}\n")
+    # Inspect raw target BEFORE .resolve() so direct symlinks/junctions/offline placeholders cannot bypass checks.
+    raw_abs = Path(os.path.abspath(args.repo))
+    try:
+        os.stat(raw_abs, follow_symlinks=False)
+    except FileNotFoundError:
+        sys.stderr.write(f"[ERROR] Path does not exist: {raw_abs}\n")
+        return 2
+    except OSError as exc:
+        sys.stderr.write(f"[ERROR] Cannot inspect path {raw_abs}: {exc}\n")
         return 2
 
-    repo_root = find_git_root(target_dir)
+    unsafe_entry = _check_unsafe_entry(raw_abs)
+    if unsafe_entry:
+        sys.stderr.write(
+            f"[ERROR] Target is a link/offline placeholder [{unsafe_entry}]: {raw_abs}\n"
+        )
+        return 2
+
+    target_dir = raw_abs.resolve()
+    if not target_dir.is_dir():
+        sys.stderr.write(f"[ERROR] Target is not a directory: {target_dir}\n")
+        return 2
+
+    if args.recent_minutes is not None and args.recent_minutes <= 0:
+        sys.stderr.write("[ERROR] --recent-minutes must be a positive integer\n")
+        return 2
+
+    probe = probe_git_repo(target_dir)
+    repo_root = probe.repo_root if probe.status == "OK" else None
     cfg = load_config(repo_root)
     if args.max_bytes is not None:
         cfg.max_bytes = max(512, args.max_bytes)
@@ -1101,47 +1668,75 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_untracked_per_dir is not None:
         cfg.max_untracked_per_dir = max(1, args.max_untracked_per_dir)
 
-    if args.target_file:
-        code, output = handle_single_file_mode(
-            target_dir=target_dir,
-            repo_root=repo_root,
-            file_arg=args.target_file,
-            lines_arg=args.lines,
-            base_spec=args.base,
-            cfg=cfg,
-            repo_arg=args.repo,
-            include_deleted=args.include_deleted,
-        )
-        if code != 0:
-            sys.stderr.write(output)
-        else:
-            sys.stdout.write(output)
-        return code
+    try:
+        # --base validation must happen before --file dispatch (bad ref / bad combination never touches disk).
+        if args.base is not None:
+            if probe.status != "OK" or repo_root is None:
+                sys.stderr.write(
+                    "[ERROR] --base requires a Git repository; this path is not a usable repo.\n"
+                )
+                return 2
+            if args.lines is not None:
+                sys.stderr.write("[ERROR] --base cannot be combined with --lines\n")
+                return 2
+            ok, msg = validate_base_ref(repo_root, args.base)
+            if not ok:
+                sys.stderr.write(f"[ERROR] {msg}\n")
+                return 2
 
-    if repo_root is None:
-        sys.stderr.write(
-            f"[ERROR] Not a Git repository: {target_dir}. "
-            "Pass --file <path> --lines 1:120 to safely preview a file outside Git.\n"
-        )
-        return 2
+        if args.target_file:
+            code, output = handle_single_file_mode(
+                target_dir=target_dir,
+                repo_root=repo_root,
+                file_arg=args.target_file,
+                lines_arg=args.lines,
+                base_spec=args.base,
+                cfg=cfg,
+                repo_arg=args.repo,
+                include_deleted=args.include_deleted,
+            )
+            if code != 0:
+                sys.stderr.write(output.replace("\r\n", "\n"))
+            else:
+                _emit_stdout(output, cfg.max_bytes)
+            return code
 
-    if args.base and ".." not in args.base:
-        verify = run_git(repo_root, ["rev-parse", "--verify", args.base])
-        if verify.returncode != 0:
-            sys.stderr.write(f"[ERROR] Unknown Git ref: {args.base}\n")
+        if probe.status == "UNREADABLE":
+            sys.stderr.write(
+                f"[ERROR] Version control repository is unreadable: {probe.reason or target_dir}. "
+                "Repo-level queries are refused; use --file <path> --lines 1:120 for safe disk reads.\n"
+            )
             return 2
 
-    report = build_report(
-        repo_root=repo_root,
-        base_spec=args.base,
-        stat_only=args.stat,
-        no_filter=args.no_filter,
-        include_deleted=args.include_deleted,
-        cfg=cfg,
-        repo_arg=args.repo,
-    )
-    sys.stdout.write(report)
-    return 0
+        if probe.status == "OK" and repo_root is not None:
+            report = build_report(
+                repo_root=repo_root,
+                base_spec=args.base,
+                stat_only=args.stat,
+                no_filter=args.no_filter,
+                include_deleted=args.include_deleted,
+                cfg=cfg,
+                repo_arg=args.repo,
+                scan_state=ScanState(),
+            )
+            _emit_stdout(report, cfg.max_bytes)
+            return 0
+
+        # NOT_A_REPO / NO_GIT_CLI: read-only NON-GIT degradation (never silently Clean).
+        code, output = build_non_git_report(
+            target_dir, cfg, args.recent_minutes, args.repo, no_filter=args.no_filter
+        )
+        if code != 0:
+            sys.stderr.write(output.replace("\r\n", "\n"))
+        else:
+            _emit_stdout(output, cfg.max_bytes)
+        return code
+    except GitCommandError as exc:
+        sys.stderr.write(f"[ERROR] {exc}\n")
+        return 2
+    except (PermissionError, OSError) as exc:
+        sys.stderr.write(f"[ERROR] File/disk access failed: {exc}\n")
+        return 2
 
 
 if __name__ == "__main__":

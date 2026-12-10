@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import safe_diff
@@ -351,6 +353,458 @@ class SafeDiffTests(unittest.TestCase):
             self.assertEqual(code2, 0, err2)
             self.assertIn("base=HEAD~1", out2)
             self.assertIn("+print('v2')", out2)
+
+
+    def test_utf8_byte_budget_keeps_ascii_status_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            long_dir = Path(tmp) / ("测" * 180)
+            long_dir.mkdir()
+            (long_dir / "note.txt").write_text("hello\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "utf8",
+                    str(Path(safe_diff.__file__)),
+                    "--repo",
+                    str(long_dir),
+                    "--max-bytes",
+                    "512",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            self.assertLessEqual(len(proc.stdout), 512)
+            self.assertTrue(proc.stdout.startswith(b"[safe_diff] Mode=NON-GIT"))
+
+    def test_empty_base_diff_never_falls_back_to_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "demo.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+            _git(repo, "add", "demo.py")
+            _git(repo, "commit", "-m", "init")
+            code, out, err = _run_cli(
+                ["--repo", str(repo), "--base", "HEAD..HEAD", "--file", "demo.py"]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("[NO-CHANGES]", out)
+            self.assertIn("base=HEAD..HEAD", out)
+            self.assertNotIn("def hello", out)
+
+    def test_base_validation_precedes_file_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "plain"
+            plain.mkdir()
+            (plain / "note.txt").write_text("line1\n", encoding="utf-8")
+            code, _out, err = _run_cli(
+                ["--repo", str(plain), "--base", "HEAD", "--file", "note.txt", "--lines", "1:1"]
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("--base requires a Git repository", err)
+
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _init_repo(repo)
+            (repo / "note.txt").write_text("line1\n", encoding="utf-8")
+            _git(repo, "add", "note.txt")
+            _git(repo, "commit", "-m", "init")
+
+            code2, _out2, err2 = _run_cli(
+                ["--repo", str(repo), "--base", "no-such-ref", "--file", "note.txt"]
+            )
+            self.assertEqual(code2, 2)
+            self.assertIn("Unknown Git ref", err2)
+
+            code3, _out3, err3 = _run_cli(
+                ["--repo", str(repo), "--base", "HEAD", "--file", "note.txt", "--lines", "1:1"]
+            )
+            self.assertEqual(code3, 2)
+            self.assertIn("cannot be combined", err3)
+
+    def test_missing_git_cli_degrades_to_non_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.txt").write_text("hello\n", encoding="utf-8")
+            with mock.patch.object(safe_diff.subprocess, "run", side_effect=FileNotFoundError("no git")):
+                code, out, err = _run_cli(["--repo", str(root)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("Mode=NON-GIT", out)
+            self.assertIn("a.txt", out)
+
+    def test_broken_repo_markers_are_unreadable_not_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Standalone broken repo: empty .git directory.
+            bad = base / "bad_repo"
+            bad.mkdir()
+            (bad / ".git").mkdir()
+            (bad / "note.txt").write_text("line1\nline2\n", encoding="utf-8")
+            code, out, err = _run_cli(["--repo", str(bad)])
+            self.assertEqual(code, 2)
+            self.assertNotIn("Clean", out)
+            self.assertNotIn("Clean", err)
+            # Disk reading still works for explicit ranges.
+            code_f, out_f, err_f = _run_cli(
+                ["--repo", str(bad), "--file", str(bad / "note.txt"), "--lines", "1:1"]
+            )
+            self.assertEqual(code_f, 0, err_f)
+            self.assertIn("line1", out_f)
+            # Broken repo subdirectory is also UNREADABLE.
+            sub = bad / "sub"
+            sub.mkdir()
+            code_sub, _out_sub, _err_sub = _run_cli(["--repo", str(sub)])
+            self.assertEqual(code_sub, 2)
+
+            # Nested empty .git inside a valid parent repo.
+            parent = base / "parent"
+            parent.mkdir()
+            _init_repo(parent)
+            (parent / "seed.txt").write_text("seed\n", encoding="utf-8")
+            _git(parent, "add", "seed.txt")
+            _git(parent, "commit", "-m", "init")
+            nested = parent / "deep"
+            nested.mkdir()
+            (nested / ".git").mkdir()
+            code_nested, _out_n, _err_n = _run_cli(["--repo", str(nested)])
+            self.assertEqual(code_nested, 2)
+
+    def test_scandir_permission_error_root_fails_and_subdir_marks_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            sub = root / "locked"
+            sub.mkdir(parents=True)
+            (root / "a.txt").write_text("x\n", encoding="utf-8")
+            (sub / "hidden.txt").write_text("y\n", encoding="utf-8")
+            real_scandir = os.scandir
+
+            # 1. Root directory PermissionError must return exit 2 (explicit failure).
+            root_norm = os.path.normcase(str(root.resolve()))
+
+            def fail_root(path):
+                if os.path.normcase(str(Path(path).resolve())) == root_norm:
+                    raise PermissionError("root denied")
+                return real_scandir(path)
+
+            with mock.patch.object(safe_diff.os, "scandir", side_effect=fail_root):
+                code_r, _out_r, err_r = _run_cli(["--repo", str(root)])
+            self.assertEqual(code_r, 2)
+            self.assertIn("Cannot read target directory", err_r)
+
+            # 2. Subdirectory PermissionError skips subdir and marks Scan=PARTIAL with exit 0.
+            sub_norm = os.path.normcase(str(sub.resolve()))
+
+            def fail_sub(path):
+                if os.path.normcase(str(Path(path).resolve())) == sub_norm:
+                    raise PermissionError("sub denied")
+                return real_scandir(path)
+
+            with mock.patch.object(safe_diff.os, "scandir", side_effect=fail_sub):
+                code_s, out_s, err_s = _run_cli(["--repo", str(root)])
+            self.assertEqual(code_s, 0, err_s)
+            self.assertIn("Mode=NON-GIT Scan=PARTIAL", out_s)
+            self.assertIn("a.txt", out_s)
+            self.assertNotIn("hidden.txt", out_s)
+
+    def test_git_index_bytes_unchanged_after_touch_and_raw_stdout_cap_1312(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            for i in range(12):
+                (repo / f"mod_{i}.py").write_text(f"def fn_{i}():\n    return {i}\n" * 8, encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+
+            # Touch mtime without changing contents; .git/index bytes must stay strictly identical.
+            touched = repo / "mod_0.py"
+            st = touched.stat()
+            os.utime(touched, (st.st_atime + 60, st.st_mtime + 60))
+            index_before = (repo / ".git" / "index").read_bytes()
+
+            code, out, err = _run_cli(["--repo", str(repo), "--stat"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("Mode=GIT Scan=COMPLETE", out)
+            self.assertEqual(index_before, (repo / ".git" / "index").read_bytes())
+
+            # Modify several files and verify raw redirected stdout bytes <= 1312 on Windows.
+            for i in range(6):
+                (repo / f"mod_{i}.py").write_text(f"def fn_{i}():\n    return {i + 100}\n" * 10, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "utf8",
+                    str(Path(safe_diff.__file__)),
+                    "--repo",
+                    str(repo),
+                    "--max-bytes",
+                    "1312",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+            self.assertLessEqual(len(proc.stdout), 1312)
+            self.assertTrue(proc.stdout.startswith(b"[safe_diff] Mode=GIT"))
+
+    def test_git_status_128_never_reports_clean_and_opaque_untracked_dir_marks_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "a.py")
+            _git(repo, "commit", "-m", "init")
+
+            real_run_git = safe_diff.run_git
+
+            def fail_status(repo_root, args, **kwargs):
+                if args and args[0] == "status":
+                    return subprocess.CompletedProcess(["git", *args], 128, b"", b"fatal: simulated index error")
+                return real_run_git(repo_root, args, **kwargs)
+
+            with mock.patch.object(safe_diff, "run_git", side_effect=fail_status):
+                code, out, err = _run_cli(["--repo", str(repo)])
+            self.assertEqual(code, 2)
+            self.assertNotIn("Clean", out)
+            self.assertIn("git status failed", err)
+
+            # Simulate ?? opaque/ untracked directory where scandir fails: never report Clean.
+            opaque = repo / "opaque"
+            opaque.mkdir()
+            (opaque / "secret.py").write_text("y = 2\n", encoding="utf-8")
+            real_scandir = os.scandir
+            opaque_norm = os.path.normcase(str(opaque.resolve()))
+
+            def fail_opaque(path):
+                if os.path.normcase(str(Path(path).resolve())) == opaque_norm:
+                    raise PermissionError("opaque denied")
+                return real_scandir(path)
+
+            with mock.patch.object(safe_diff.os, "scandir", side_effect=fail_opaque):
+                code2, out2, err2 = _run_cli(["--repo", str(repo), "--stat"])
+            self.assertEqual(code2, 0, err2)
+            self.assertIn("Mode=GIT Scan=PARTIAL", out2)
+            self.assertNotIn("Clean (", out2)
+            self.assertIn("opaque/", out2)
+
+    def test_single_file_permission_error_and_fs_root_refusal_and_missing_git_file_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plain"
+            root.mkdir()
+            secret = root / "locked.txt"
+            secret.write_text("line1\nline2\n", encoding="utf-8")
+
+            # Missing git CLI still allows --file --lines cleanly.
+            with mock.patch.object(safe_diff.subprocess, "run", side_effect=FileNotFoundError("no git")):
+                code_ok, out_ok, err_ok = _run_cli(
+                    ["--repo", str(root), "--file", "locked.txt", "--lines", "1:1"]
+                )
+            self.assertEqual(code_ok, 0, err_ok)
+            self.assertIn("1: line1", out_ok)
+
+            # PermissionError in ranged file reader returns exit 2 without Traceback.
+            with mock.patch.object(safe_diff, "read_file_lines_ranged", side_effect=PermissionError("no access")):
+                code_p, _out_p, err_p = _run_cli(
+                    ["--repo", str(root), "--file", "locked.txt", "--lines", "1:1"]
+                )
+            self.assertEqual(code_p, 2)
+            self.assertIn("Cannot read file", err_p)
+            self.assertNotIn("Traceback", err_p)
+
+            # Filesystem/drive root is refused in NON-GIT mode.
+            drive_root = Path(root.anchor)
+            code_root, _out_root, err_root = _run_cli(["--repo", str(drive_root)])
+            self.assertEqual(code_root, 2)
+            self.assertIn("Refusing to scan", err_root)
+
+    def test_non_git_metadata_only_no_gitignore_read_office_and_recent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            (root / ".gitignore").write_text("*.txt\n!a.txt\n", encoding="utf-8")
+            (root / "a.txt").write_text("keep me\n", encoding="utf-8")
+            (root / "b.txt").write_text("also keep\n", encoding="utf-8")
+            (root / "keep.py").write_text("print(1)\n", encoding="utf-8")
+            (root / "report.docx").write_bytes(b"PK\x03\x04fake")
+            nm = root / "node_modules"
+            nm.mkdir()
+            (nm / "lib.js").write_text("x\n", encoding="utf-8")
+
+            root_norm = os.path.normcase(str(root.resolve()))
+            opened_in_target: list[str] = []
+            real_open = open
+            real_path_open = Path.open
+
+            def _record_if_inside(path_obj) -> None:
+                try:
+                    cand = os.path.normcase(str(Path(os.fspath(path_obj)).resolve()))
+                except (TypeError, OSError):
+                    return
+                try:
+                    if os.path.commonpath([root_norm, cand]) == root_norm:
+                        opened_in_target.append(cand)
+                except ValueError:
+                    pass
+
+            def spy_open(file, *args, **kwargs):
+                _record_if_inside(file)
+                return real_open(file, *args, **kwargs)
+
+            def spy_path_open(self_path, *args, **kwargs):
+                _record_if_inside(self_path)
+                return real_path_open(self_path, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=spy_open), mock.patch.object(
+                Path, "open", spy_path_open
+            ):
+                code, out, err = _run_cli(["--repo", str(root), "--recent-minutes", "30"])
+                code_nf, out_nf, err_nf = _run_cli(["--repo", str(root), "--no-filter"])
+
+            self.assertEqual([], opened_in_target, f"NON-GIT mode unexpectedly opened files: {opened_in_target}")
+            self.assertEqual(code, 0, err)
+            self.assertIn("Mode=NON-GIT Scan=COMPLETE", out)
+            self.assertIn("a.txt", out)
+            self.assertIn("b.txt", out)
+            self.assertIn("keep.py", out)
+            self.assertIn("report.docx", out)
+            self.assertIn("[OFFICE/DOC]", out)
+            self.assertIn("[FILTERED]", out)
+            self.assertNotIn("node_modules/lib.js", out)
+
+            self.assertEqual(code_nf, 0, err_nf)
+            self.assertIn("a.txt", out_nf)
+            self.assertIn("node_modules/lib.js", out_nf)
+
+            bad_code, _bad_out, bad_err = _run_cli(["--repo", str(root), "--recent-minutes", "0"])
+            self.assertEqual(bad_code, 2)
+            self.assertIn("positive integer", bad_err)
+
+    def test_entry_time_and_depth_caps_preserve_collected_files_and_flag_partial(self) -> None:
+        original_budget = safe_diff.ScanBudget
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "many"
+            root.mkdir()
+            for i in range(5):
+                (root / f"f{i}.txt").write_text("x\n", encoding="utf-8")
+
+            # Entry cap preserves the 2 already-scanned files instead of dropping them.
+            with mock.patch.object(safe_diff, "ScanBudget", lambda: original_budget(max_entries=2)):
+                code, out, err = _run_cli(["--repo", str(root)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("Scan=PARTIAL", out)
+            self.assertIn("entry-cap", out)
+            self.assertNotIn("(no scannable files)", out)
+            file_rows = [ln for ln in out.splitlines() if ln.startswith("  F ")]
+            self.assertEqual(2, len(file_rows), out)
+
+            # Time cap also preserves already-collected files before exiting scan.
+            class _TimedOutAfterTwo(original_budget):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._checks = 0
+
+                def over_time(self) -> bool:
+                    self._checks += 1
+                    if self._checks > 2:
+                        self.hit_time_cap = True
+                        return True
+                    return False
+
+            with mock.patch.object(safe_diff, "ScanBudget", _TimedOutAfterTwo):
+                code_t, out_t, err_t = _run_cli(["--repo", str(root)])
+            self.assertEqual(code_t, 0, err_t)
+            self.assertIn("Scan=PARTIAL", out_t)
+            self.assertIn("time-cap", out_t)
+            self.assertNotIn("(no scannable files)", out_t)
+            file_rows_t = [ln for ln in out_t.splitlines() if ln.startswith("  F ")]
+            self.assertEqual(2, len(file_rows_t), out_t)
+
+        # Git untracked dir truncation also preserves scanned subset + marks directory truncated.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "git_cap"
+            repo.mkdir()
+            _init_repo(repo)
+            (repo / "seed.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "seed.py")
+            _git(repo, "commit", "-m", "init")
+            big = repo / "bigdir"
+            big.mkdir()
+            for i in range(5):
+                (big / f"u{i}.py").write_text(f"v = {i}\n", encoding="utf-8")
+            with mock.patch.object(safe_diff, "ScanBudget", lambda: original_budget(max_entries=2)):
+                code_g, out_g, err_g = _run_cli(["--repo", str(repo), "--stat"])
+            self.assertEqual(code_g, 0, err_g)
+            self.assertIn("Mode=GIT Scan=PARTIAL", out_g)
+            self.assertIn("[SCAN-TRUNCATED]", out_g)
+            untracked_files = [ln for ln in out_g.splitlines() if "?? bigdir/u" in ln]
+            self.assertEqual(2, len(untracked_files), out_g)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "deep"
+            nested = root / "a" / "b" / "c"
+            nested.mkdir(parents=True)
+            (nested / "leaf.txt").write_text("x\n", encoding="utf-8")
+            with mock.patch.object(safe_diff, "ScanBudget", lambda: original_budget(max_depth=1)):
+                code2, out2, err2 = _run_cli(["--repo", str(root)])
+            self.assertEqual(code2, 0, err2)
+            self.assertIn("Scan=PARTIAL", out2)
+            self.assertIn("depth-cap", out2)
+
+    def test_symlink_or_windows_junction_is_not_traversed_and_direct_repo_link_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            outside = Path(tmp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "leak.txt").write_text("secret\n", encoding="utf-8")
+            link_path = root / "link_dir"
+
+            def _make_link(src_link: Path, dst_target: Path) -> bool:
+                if sys.platform.startswith("win"):
+                    proc = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(src_link), str(dst_target)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        return True
+                if hasattr(os, "symlink"):
+                    try:
+                        os.symlink(dst_target, src_link, target_is_directory=True)
+                        return True
+                    except (OSError, NotImplementedError):
+                        return False
+                return False
+
+            if not _make_link(link_path, outside):
+                self.skipTest("neither Windows junction nor symlink creation permitted")
+
+            (root / "keep.txt").write_text("ok\n", encoding="utf-8")
+            code, out, err = _run_cli(["--repo", str(root)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("Mode=NON-GIT Scan=PARTIAL", out)
+            self.assertIn("keep.txt", out)
+            self.assertNotIn("leak.txt", out)
+
+            # Passing the junction/symlink directly as --repo (with or without trailing slash) must be refused BEFORE .resolve().
+            for direct_arg in (str(link_path), str(link_path) + os.sep):
+                code_d, out_d, err_d = _run_cli(["--repo", direct_arg])
+                self.assertEqual(code_d, 2, out_d)
+                self.assertNotIn("Scan=COMPLETE", out_d)
+                self.assertNotIn("leak.txt", out_d)
+                self.assertIn("link/offline placeholder", err_d)
+
+            # Direct link pointing to a Git repo is also refused at CLI entry.
+            git_target = Path(tmp) / "git_real"
+            git_target.mkdir()
+            _init_repo(git_target)
+            (git_target / "a.py").write_text("x = 1\n", encoding="utf-8")
+            git_link = Path(tmp) / "git_link"
+            if _make_link(git_link, git_target):
+                code_gl, out_gl, err_gl = _run_cli(["--repo", str(git_link)])
+                self.assertEqual(code_gl, 2, out_gl)
+                self.assertIn("link/offline placeholder", err_gl)
 
 
 if __name__ == "__main__":
