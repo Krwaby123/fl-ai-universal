@@ -572,6 +572,525 @@ class SetupProjectTest(unittest.TestCase):
             self.assertIn(b"[ERROR]", proc.stderr)
             self.assertEqual([], list(target.rglob("*")))
 
+    def test_global_auto_detect_and_clean_uninstall_across_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".claude").mkdir(parents=True)
+
+            codex_orig = b"# My Codex Rules\r\n1. Always keep tests green.\r\n"
+            codex_agents = fake_home / ".codex" / "AGENTS.md"
+            codex_agents.write_bytes(codex_orig)
+
+            # 1. --global --dry-run detects Antigravity, Codex, Claude without duplicating Gemini CLI, and writes nothing.
+            dry_acts, dry_specs = sp.setup_global(REPO_ROOT, fake_home, dry_run=True, stamp="2026-12-11")
+            self.assertEqual(["antigravity", "codex", "claude"], [s.tool_id for s in dry_specs])
+            self.assertFalse((fake_home / ".gemini" / "config" / "plugins").exists())
+            self.assertFalse((fake_home / ".claude" / "CLAUDE.md").exists())
+            self.assertFalse((fake_home / ".gemini" / "GEMINI.md").exists())
+            self.assertEqual(codex_orig, codex_agents.read_bytes())
+            self.assertTrue(any(a.op == "CREATE" for a in dry_acts))
+            self.assertTrue(any(a.op == "APPEND" for a in dry_acts))
+
+            # 2. Real --global installs rules only (NO skill by default) with project-override precedence.
+            acts, specs = sp.setup_global(REPO_ROOT, fake_home, stamp="2026-12-11")
+            self.assertEqual(["antigravity", "codex", "claude"], [s.tool_id for s in specs])
+
+            plugin_dir = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            plugin_json = plugin_dir / "plugin.json"
+            plugin_rules = plugin_dir / "rules" / "AGENTS.md"
+            plugin_skill = plugin_dir / "skills" / "human-sync-gate" / "SKILL.md"
+            claude_md = fake_home / ".claude" / "CLAUDE.md"
+
+            self.assertTrue(plugin_json.is_file())
+            self.assertTrue(plugin_rules.is_file())
+            self.assertFalse(plugin_skill.exists())
+            self.assertFalse((fake_home / ".codex" / "skills").exists())
+            self.assertFalse((fake_home / ".claude" / "skills").exists())
+            self.assertFalse((fake_home / ".gemini" / "GEMINI.md").exists())
+
+            rules_text = plugin_rules.read_text(encoding="utf-8")
+            self.assertIn("项目规则优先", rules_text)
+            self.assertNotIn("<按当前项目替换为真实构建 / 单测 / lint 命令>", rules_text)
+            self.assertIn("fl-ai-universal:full | scope: global", rules_text)
+
+            codex_after = codex_agents.read_bytes()
+            self.assertTrue(codex_after.startswith(codex_orig))
+            self.assertIn(b"fl-ai-universal:start | scope: global", codex_after)
+            self.assertTrue(claude_md.is_file())
+
+            # 3. Re-running with a different date is idempotent (all SKIP).
+            acts_again, _ = sp.setup_global(REPO_ROOT, fake_home, stamp="2026-12-12")
+            self.assertTrue(all(a.op == "SKIP" for a in acts_again), acts_again)
+
+            # 4. Opt-in --global --with-human-sync installs global skills across supporting tools.
+            skill_acts, _ = sp.setup_global(REPO_ROOT, fake_home, with_human_sync=True, stamp="2026-12-11")
+            self.assertEqual(3, sum(1 for a in skill_acts if a.op == "CREATE" and a.path.endswith("SKILL.md")))
+            self.assertEqual(SKILL_SRC.read_bytes(), plugin_skill.read_bytes())
+            self.assertEqual(SKILL_SRC.read_bytes(), (fake_home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md").read_bytes())
+            self.assertEqual(SKILL_SRC.read_bytes(), (fake_home / ".claude" / "skills" / "human-sync-gate" / "SKILL.md").read_bytes())
+
+            # 5. --remove-global cleanly removes Antigravity plugin, restores Codex byte-for-byte, removes pure-managed Claude file & skills.
+            rm_acts, _ = sp.remove_global(REPO_ROOT, fake_home)
+            self.assertTrue(any(a.op == "REMOVE" for a in rm_acts))
+            self.assertFalse(plugin_dir.exists())
+            self.assertEqual(codex_orig, codex_agents.read_bytes())
+            self.assertFalse((fake_home / ".codex" / "skills" / "human-sync-gate").exists())
+            self.assertFalse(claude_md.exists())
+            self.assertFalse((fake_home / ".claude" / "skills" / "human-sync-gate").exists())
+
+    def test_global_preserves_user_files_mixed_eol_and_unmanaged_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".gemini" / "settings.json").write_text("{}\n", encoding="utf-8")
+
+            # Scenario A: Codex file has user rules both BEFORE (mixed CRLF+LF) and AFTER the managed block.
+            codex_agents = fake_home / ".codex" / "AGENTS.md"
+            before_user = b"# Top Rules\r\nKeep CRLF here.\r\nAnd trailing LF line.\n"
+            codex_agents.write_bytes(before_user)
+            sp.setup_global(REPO_ROOT, fake_home, tools=["codex", "gemini"], with_human_sync=True, stamp="2026-12-11")
+
+            after_user = b"\n# Bottom Rules\nAdded after install.\n"
+            codex_agents.write_bytes(codex_agents.read_bytes() + after_user)
+
+            # Gemini CLI got global block in ~/.gemini/GEMINI.md and cleanly skipped SKILL.md.
+            gemini_md = fake_home / ".gemini" / "GEMINI.md"
+            self.assertTrue(gemini_md.is_file())
+
+            # Pure --global --remove-human-sync never modifies Codex rules.
+            codex_before_rm_skill = codex_agents.read_bytes()
+            rm_skill_acts, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["codex"], remove_human_sync=True, stamp="2026-12-11")
+            self.assertEqual(["REMOVE"], [a.op for a in rm_skill_acts])
+            self.assertEqual(codex_before_rm_skill, codex_agents.read_bytes())
+            self.assertFalse((fake_home / ".codex" / "skills" / "human-sync-gate").exists())
+
+            # --remove-global removes managed block while preserving exact bytes (both CRLF and LF) of top & bottom sections.
+            sp.remove_global(REPO_ROOT, fake_home, tools=["codex", "gemini"])
+            self.assertEqual(before_user + after_user, codex_agents.read_bytes())
+            self.assertFalse(gemini_md.exists())
+
+            # Scenario B: Antigravity plugin with an extra user file keeps the extra file on --remove-global (both dry-run and real).
+            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], with_human_sync=True, stamp="2026-12-11")
+            plugin_dir = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            extra_user_file = plugin_dir / "my_notes.md"
+            extra_user_file.write_text("do not delete me\n", encoding="utf-8")
+
+            dry_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], dry_run=True)
+            self.assertTrue(any(a.op == "SKIP" and "extra user files" in a.detail for a in dry_rm), dry_rm)
+            self.assertTrue((plugin_dir / "rules" / "AGENTS.md").is_file())
+
+            real_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            self.assertTrue(any(a.op == "SKIP" and "extra user files" in a.detail for a in real_rm), real_rm)
+            self.assertFalse((plugin_dir / "rules" / "AGENTS.md").exists())
+            self.assertFalse((plugin_dir / "plugin.json").exists())
+            self.assertEqual("do not delete me\n", extra_user_file.read_text(encoding="utf-8"))
+
+            # Scenario C: Unmanaged user plugin sharing the same folder name is protected by default.
+            extra_user_file.unlink()
+            (plugin_dir / "rules").mkdir(parents=True, exist_ok=True)
+            custom_plugin_rules = b"# My Own Unmanaged Plugin\n"
+            (plugin_dir / "rules" / "AGENTS.md").write_bytes(custom_plugin_rules)
+
+            acts_prot, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            self.assertEqual(["SKIP"], [a.op for a in acts_prot])
+            self.assertEqual(custom_plugin_rules, (plugin_dir / "rules" / "AGENTS.md").read_bytes())
+
+            rm_prot, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            self.assertEqual(["SKIP"], [a.op for a in rm_prot])
+            self.assertEqual(custom_plugin_rules, (plugin_dir / "rules" / "AGENTS.md").read_bytes())
+
+    def test_global_rejects_symlink_junction_escape_and_cli_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside_secret"
+            outside.mkdir()
+            outside_agents = outside / "AGENTS.md"
+            outside_bytes = b"# Sensitive Outside File\n"
+            outside_agents.write_bytes(outside_bytes)
+
+            # 1. Symlink / Windows junction on ~/.codex must be rejected even under --dry-run.
+            fake_home = base / "home_link"
+            fake_home.mkdir()
+            if _create_dir_link(fake_home / ".codex", outside):
+                with self.assertRaises(ValueError):
+                    sp.setup_global(REPO_ROOT, fake_home, dry_run=True, stamp="2026-12-11")
+                with self.assertRaises(ValueError):
+                    sp.remove_global(REPO_ROOT, fake_home, dry_run=True)
+                self.assertEqual(outside_bytes, outside_agents.read_bytes())
+
+            # 2. Empty home directory (no AI tools installed) exits 0 with GLOBAL-DETECT=NONE and creates nothing.
+            empty_home = base / "empty_home"
+            empty_home.mkdir()
+            proc_empty = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    str(SCRIPTS_DIR / "setup_project.py"),
+                    "--global",
+                    "--dry-run",
+                    "--home",
+                    str(empty_home),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(0, proc_empty.returncode, proc_empty.stderr.decode("utf-8", "replace"))
+            self.assertIn(b"[GLOBAL-DETECT=NONE]", proc_empty.stdout)
+            self.assertEqual([], list(empty_home.rglob("*")))
+
+            # 3. Explicit --global-tools codex on absent ~/.codex skips safely without creating ~/.codex.
+            skip_acts, skip_specs = sp.setup_global(REPO_ROOT, empty_home, tools=["codex"], stamp="2026-12-11")
+            self.assertEqual([], skip_specs)
+            self.assertEqual(["SKIP"], [a.op for a in skip_acts])
+            self.assertEqual([], list(empty_home.rglob("*")))
+
+            # 4. Conflicting CLI combinations must exit 2 before any writes.
+            proj = base / "proj"
+            proj.mkdir()
+            bad_invocations = [
+                ["--global", "--target", str(proj), "--home", str(empty_home)],
+                ["--remove-global", "--target", str(proj), "--home", str(empty_home)],
+                ["--global", "--exclude-local-git", "--home", str(empty_home)],
+                ["--global", "--migrate-legacy", "--home", str(empty_home)],
+                ["--remove-global", "--with-human-sync", "--home", str(empty_home)],
+                ["--target", str(proj), "--global-tools", "codex"],
+                ["--global", "--global-tools", "unknown_ide", "--home", str(empty_home)],
+            ]
+            for extra_args in bad_invocations:
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"), *extra_args],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(2, proc.returncode, f"Expected exit 2 for {extra_args}, got {proc.returncode}")
+                self.assertIn(b"[ERROR]", proc.stderr)
+            self.assertEqual([], list(empty_home.rglob("*")))
+            self.assertEqual([], list(proj.rglob("*")))
+
+    def test_global_marker_integrity_inline_refs_and_duplicate_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".codex").mkdir(parents=True)
+            codex_agents = fake_home / ".codex" / "AGENTS.md"
+
+            # 1. Unclosed start marker protects user rules during both --global and --remove-global.
+            corrupt_bytes = (
+                "<!-- fl-ai-universal:start | scope: global | date: 2025-01-01 -->\n"
+                "# Important User Rules\nNever delete this.\n"
+            ).encode("utf-8")
+            codex_agents.write_bytes(corrupt_bytes)
+
+            acts_in, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["codex"], stamp="2026-12-11")
+            self.assertEqual(["SKIP"], [a.op for a in acts_in])
+            self.assertIn("Unclosed", acts_in[0].detail)
+            self.assertEqual(corrupt_bytes, codex_agents.read_bytes())
+
+            acts_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["codex"])
+            self.assertEqual(["SKIP"], [a.op for a in acts_rm])
+            self.assertEqual(corrupt_bytes, codex_agents.read_bytes())
+
+            # 2. Inline marker references are NOT matched as managed blocks.
+            inline_bytes = (
+                "# Docs Note\n"
+                "Mention `<!-- fl-ai-universal:start | scope: global -->` and `<!-- fl-ai-universal:end -->` inline.\n"
+            ).encode("utf-8")
+            codex_agents.write_bytes(inline_bytes)
+            acts_app, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["codex"], stamp="2026-12-11")
+            self.assertEqual(["APPEND"], [a.op for a in acts_app])
+            acts_un, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["codex"])
+            self.assertEqual(["UPDATE"], [a.op for a in acts_un])
+            self.assertEqual(inline_bytes, codex_agents.read_bytes())
+
+            # 3. Multiple complete global blocks are all removed in one --remove-global while preserving user middle & project-scoped block.
+            dup_bytes = (
+                "<!-- fl-ai-universal:start | scope: global | source: fl-ai-universal | date: 2025-01-01 -->\n"
+                "old block 1\n"
+                "<!-- fl-ai-universal:end -->\n\n"
+                "# User Middle\nKeep me.\n\n"
+                "<!-- fl-ai-universal:start | source: fl-ai-universal | date: 2025-02-01 -->\n"
+                "project-scoped reference block\n"
+                "<!-- fl-ai-universal:end -->\n\n"
+                "<!-- fl-ai-universal:start | scope: global | source: fl-ai-universal | date: 2025-03-01 -->\n"
+                "old block 2\n"
+                "<!-- fl-ai-universal:end -->\n"
+            ).encode("utf-8")
+            codex_agents.write_bytes(dup_bytes)
+            acts_rm_dup, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["codex"])
+            self.assertEqual(["UPDATE"], [a.op for a in acts_rm_dup])
+            after_dup = codex_agents.read_text(encoding="utf-8")
+            self.assertNotIn("old block 1", after_dup)
+            self.assertNotIn("old block 2", after_dup)
+            self.assertIn("# User Middle\nKeep me.", after_dup)
+            self.assertIn("project-scoped reference block", after_dup)
+
+    def test_global_antigravity_ownership_skill_only_and_empty_subdir_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            plugin_dir = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+
+            # 1. Custom plugin sharing name + displayName (different version/description) is protected even under --remove-global --force.
+            plugin_dir.mkdir(parents=True)
+            custom_manifest = (
+                '{\n  "name": "fl-ai-universal",\n  "displayName": "FL AI Universal",\n'
+                '  "description": "My own custom plugin",\n  "version": "9.9.9"\n}\n'
+            ).encode("utf-8")
+            (plugin_dir / "plugin.json").write_bytes(custom_manifest)
+            (plugin_dir / "skills" / "human-sync-gate").mkdir(parents=True)
+            custom_skill = b"# My Custom Skill Inside Custom Plugin\n"
+            (plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").write_bytes(custom_skill)
+
+            dry_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], dry_run=True)
+            self.assertEqual(["SKIP"], [a.op for a in dry_rm])
+            real_rm_force, specs_rm = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], force=True)
+            self.assertEqual(["SKIP"], [a.op for a in real_rm_force])
+            self.assertEqual(custom_manifest, (plugin_dir / "plugin.json").read_bytes())
+            self.assertEqual(custom_skill, (plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").read_bytes())
+
+            # Hint must warn on unmanaged conflict and NOT claim Antigravity rules are active.
+            conflict_acts, conflict_specs = sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            self.assertEqual(["SKIP"], [a.op for a in conflict_acts])
+            hints = sp.format_global_hints(conflict_specs, is_remove=False, dry_run=False, actions=conflict_acts)
+            self.assertTrue(any("[GLOBAL-WARN]" in h for h in hints), hints)
+            self.assertFalse(any("[GLOBAL-ANTIGRAVITY]" in h for h in hints), hints)
+
+            # Clean test dir for next scenarios.
+            (plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").unlink()
+            (plugin_dir / "skills" / "human-sync-gate").rmdir()
+            (plugin_dir / "skills").rmdir()
+            (plugin_dir / "plugin.json").unlink()
+            plugin_dir.rmdir()
+
+            # 2. --global --skip-agents --with-human-sync creates manifest + skill, and both pure skill remove & --remove-global work.
+            sk_acts, _ = sp.setup_global(
+                REPO_ROOT, fake_home, tools=["antigravity"], skip_agents=True, with_human_sync=True, stamp="2026-12-11"
+            )
+            self.assertTrue((plugin_dir / "plugin.json").is_file())
+            self.assertTrue((plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").is_file())
+            self.assertFalse((plugin_dir / "rules" / "AGENTS.md").exists())
+            self.assertEqual(["CREATE", "CREATE"], [a.op for a in sk_acts])
+
+            pure_rm_sk, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], remove_human_sync=True, stamp="2026-12-11")
+            self.assertEqual(["REMOVE"], [a.op for a in pure_rm_sk])
+            self.assertFalse((plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").exists())
+            self.assertTrue((plugin_dir / "plugin.json").is_file())
+
+            # Re-add skill, then --remove-global removes manifest + skill + plugin_dir cleanly.
+            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], skip_agents=True, with_human_sync=True, stamp="2026-12-11")
+            sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            self.assertFalse(plugin_dir.exists())
+
+            # 3. Uninstall leaving an empty user subdir reports retention in BOTH dry-run and real run, and subsequent --global reinstalls cleanly.
+            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            empty_user_dir = plugin_dir / "my_empty_folder"
+            empty_user_dir.mkdir()
+
+            dry_sub, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], dry_run=True)
+            self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in dry_sub), dry_sub)
+            real_sub, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in real_sub), real_sub)
+            self.assertTrue(empty_user_dir.is_dir())
+            self.assertFalse((plugin_dir / "plugin.json").exists())
+
+            # Reinstalling after uninstall with leftover user dir succeeds without false unmanaged conflict.
+            reinstall_acts, reinstall_specs = sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            self.assertEqual(["CREATE", "CREATE"], [a.op for a in reinstall_acts])
+            self.assertTrue((plugin_dir / "plugin.json").is_file())
+            self.assertTrue((plugin_dir / "rules" / "AGENTS.md").is_file())
+            self.assertTrue(empty_user_dir.is_dir())
+            ok_hints = sp.format_global_hints(reinstall_specs, is_remove=False, dry_run=False, actions=reinstall_acts)
+            self.assertTrue(any("[GLOBAL-ANTIGRAVITY]" in h for h in ok_hints), ok_hints)
+
+    def test_global_preflight_non_utf8_zero_partial_writes_and_pure_skill_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            cp1252_codex = fake_home / ".codex" / "AGENTS.md"
+            cp1252_bytes = b"# Regra: caf\xe9\n"
+            cp1252_codex.write_bytes(cp1252_bytes)
+
+            # 1. Non-UTF-8 Codex rule aborts BEFORE creating Antigravity plugin files (exit 2, zero partial writes).
+            proc_in = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    str(SCRIPTS_DIR / "setup_project.py"),
+                    "--global",
+                    "--home",
+                    str(fake_home),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(2, proc_in.returncode, proc_in.stdout.decode("utf-8", "replace"))
+            self.assertIn(b"[ERROR]", proc_in.stderr)
+            self.assertNotIn(b"Traceback", proc_in.stderr)
+            self.assertFalse((fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR).exists())
+            self.assertEqual(cp1252_bytes, cp1252_codex.read_bytes())
+
+            # 2. Install Antigravity alone, then --remove-global across both aborts BEFORE deleting Antigravity files.
+            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            plugin_rules = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR / "rules" / "AGENTS.md"
+            self.assertTrue(plugin_rules.is_file())
+            proc_rm = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-X",
+                    "utf8",
+                    str(SCRIPTS_DIR / "setup_project.py"),
+                    "--remove-global",
+                    "--home",
+                    str(fake_home),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(2, proc_rm.returncode)
+            self.assertIn(b"[ERROR]", proc_rm.stderr)
+            self.assertTrue(plugin_rules.is_file())
+            self.assertEqual(cp1252_bytes, cp1252_codex.read_bytes())
+
+            # 3. Pure --global --remove-human-sync is NOT blocked when unrelated Codex AGENTS.md OR Gemini GEMINI.md is a directory.
+            cp1252_codex.unlink()
+            cp1252_codex.mkdir()
+            (fake_home / ".gemini" / "GEMINI.md").mkdir()
+            codex_skill = fake_home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md"
+            codex_skill.parent.mkdir(parents=True)
+            codex_skill.write_bytes(SKILL_SRC.read_bytes())
+            rm_sk_acts, _ = sp.setup_global(REPO_ROOT, fake_home, remove_human_sync=True, stamp="2026-12-11")
+            self.assertTrue(any(a.op == "REMOVE" and a.path.endswith("SKILL.md") for a in rm_sk_acts), rm_sk_acts)
+            self.assertFalse(codex_skill.exists())
+            self.assertTrue(cp1252_codex.is_dir())
+            self.assertTrue((fake_home / ".gemini" / "GEMINI.md").is_dir())
+
+    def test_global_roundtrip_blank_lines_fenced_examples_nested_manifest_and_empty_rules_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Trailing blank lines (LF & mixed CRLF+LF) and trailing whitespace appended after block are preserved byte-for-byte.
+            home1 = base / "home_bytes"
+            (home1 / ".codex").mkdir(parents=True)
+            codex_md = home1 / ".codex" / "AGENTS.md"
+            for sample in (b"solo\n\n", b"top\r\nbottom\n\n", b"top\r\nbottom\r\n\r\n"):
+                codex_md.write_bytes(sample)
+                sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
+                sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+                self.assertEqual(sample, codex_md.read_bytes(), f"Byte mismatch for {sample!r}")
+
+            # Whitespace-only content appended after the managed block is preserved on uninstall.
+            codex_md.write_bytes(b"solo\n")
+            sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
+            codex_md.write_bytes(codex_md.read_bytes() + b"\t \r\n")
+            sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+            self.assertEqual(b"solo\n\t \r\n", codex_md.read_bytes())
+
+            # Pure block + trailing user whitespace keeps the whitespace and does NOT delete the file.
+            codex_md.unlink()
+            sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
+            codex_md.write_bytes(codex_md.read_bytes() + b"\t \r\n")
+            sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+            self.assertEqual(b"\t \r\n", codex_md.read_bytes())
+
+            # 2. Fenced code block examples, 4-space indented code examples, and `scope: global-example` are NOT overwritten or deleted;
+            #    an unclosed fenced code block is safely skipped without appending unremovable blocks.
+            fenced_example = (
+                "# Tutorial\n\n"
+                "```markdown\n"
+                "<!-- fl-ai-universal:start | scope: global | date: 2025-01-01 -->\n"
+                "example body\n"
+                "<!-- fl-ai-universal:end -->\n"
+                "```\n\n"
+                "    <!-- fl-ai-universal:start | scope: global | date: 2025-01-02 -->\n"
+                "    indented example body\n"
+                "    <!-- fl-ai-universal:end -->\n\n"
+                "<!-- fl-ai-universal:start | scope: global-example | date: 2025-01-01 -->\n"
+                "near-match scope body\n"
+                "<!-- fl-ai-universal:end -->\n"
+            ).encode("utf-8")
+            codex_md.write_bytes(fenced_example)
+            acts_f, _ = sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
+            self.assertEqual(["APPEND"], [a.op for a in acts_f])
+            self.assertIn(b"example body", codex_md.read_bytes())
+            self.assertIn(b"indented example body", codex_md.read_bytes())
+            self.assertIn(b"near-match scope body", codex_md.read_bytes())
+            acts_fu, _ = sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+            self.assertEqual(["UPDATE"], [a.op for a in acts_fu])
+            self.assertEqual(fenced_example, codex_md.read_bytes())
+
+            unclosed_fence = b"# User Notes\n\n```python\nprint('still open')\n"
+            codex_md.write_bytes(unclosed_fence)
+            acts_uf1, specs_uf = sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
+            self.assertEqual(["SKIP"], [a.op for a in acts_uf1])
+            self.assertIn("Unclosed fenced code block", acts_uf1[0].detail)
+            self.assertEqual(unclosed_fence, codex_md.read_bytes())
+            uf_hints = sp.format_global_hints(specs_uf, is_remove=False, dry_run=False, actions=acts_uf1)
+            self.assertTrue(any("[GLOBAL-WARN]" in h for h in uf_hints), uf_hints)
+
+            # 3. Antigravity plugins using either official nested manifest (`.antigravity-plugin` or `.gemini-plugin`) are protected.
+            for idx, nested_rel in enumerate(sp.ANTIGRAVITY_NESTED_MANIFEST_RELS):
+                home_nested = base / f"home_nested_{idx}"
+                (home_nested / ".gemini" / "config").mkdir(parents=True)
+                pdir = home_nested / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+                nested_manifest = pdir / nested_rel
+                nested_manifest.parent.mkdir(parents=True)
+                nested_bytes = b'{"name": "fl-ai-universal", "version": "1.0.0"}\n'
+                nested_manifest.write_bytes(nested_bytes)
+                custom_sk = pdir / "skills" / "human-sync-gate" / "SKILL.md"
+                custom_sk.parent.mkdir(parents=True)
+                custom_sk_bytes = b"# Custom Skill Under Nested Plugin\n"
+                custom_sk.write_bytes(custom_sk_bytes)
+
+                acts_ni, specs_ni = sp.setup_global(REPO_ROOT, home_nested, tools=["antigravity"], stamp="2026-12-11")
+                self.assertEqual(["SKIP"], [a.op for a in acts_ni])
+                self.assertFalse((pdir / "plugin.json").exists())
+                self.assertFalse((pdir / "rules" / "AGENTS.md").exists())
+                ni_hints = sp.format_global_hints(specs_ni, is_remove=False, dry_run=False, actions=acts_ni)
+                self.assertFalse(any("[GLOBAL-ANTIGRAVITY]" in h for h in ni_hints), ni_hints)
+                self.assertTrue(any("[GLOBAL-WARN]" in h for h in ni_hints), ni_hints)
+
+                acts_nr, _ = sp.remove_global(REPO_ROOT, home_nested, tools=["antigravity"], force=True)
+                self.assertEqual(["SKIP"], [a.op for a in acts_nr])
+                self.assertEqual(nested_bytes, nested_manifest.read_bytes())
+                self.assertEqual(custom_sk_bytes, custom_sk.read_bytes())
+
+            # 4. Root manifest with extra legal fields (author/disabled) is NOT treated as official manifest.
+            home3 = base / "home_extra_fields"
+            (home3 / ".gemini" / "config").mkdir(parents=True)
+            pdir3 = home3 / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            pdir3.mkdir(parents=True)
+            ext_manifest_dict = dict(sp._official_antigravity_manifest_dict())
+            ext_manifest_dict["author"] = "someone-else"
+            ext_manifest_dict["disabled"] = True
+            ext_manifest_bytes = (sp.json.dumps(ext_manifest_dict, indent=2) + "\n").encode("utf-8")
+            (pdir3 / "plugin.json").write_bytes(ext_manifest_bytes)
+            acts_er, _ = sp.remove_global(REPO_ROOT, home3, tools=["antigravity"])
+            self.assertEqual(["SKIP"], [a.op for a in acts_er])
+            self.assertEqual(ext_manifest_bytes, (pdir3 / "plugin.json").read_bytes())
+
+            # 5. Skill-only Antigravity install + user empty `rules/` dir: dry-run and real uninstall both report retention.
+            home4 = base / "home_empty_rules"
+            (home4 / ".gemini" / "config").mkdir(parents=True)
+            pdir4 = home4 / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            sp.setup_global(
+                REPO_ROOT, home4, tools=["antigravity"], skip_agents=True, with_human_sync=True, stamp="2026-12-11"
+            )
+            (pdir4 / "rules").mkdir()
+            dry_er, _ = sp.remove_global(REPO_ROOT, home4, tools=["antigravity"], dry_run=True)
+            self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in dry_er), dry_er)
+            real_er, _ = sp.remove_global(REPO_ROOT, home4, tools=["antigravity"])
+            self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in real_er), real_er)
+            self.assertTrue((pdir4 / "rules").is_dir())
+            self.assertFalse((pdir4 / "plugin.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

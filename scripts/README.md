@@ -4,24 +4,33 @@
 
 ---
 
-## 一、`setup_project.py` — 任意项目按需一键接入（项目级，零全局污染）
+## 一、`setup_project.py` — 项目级按需接入与可选本机全局配置
 
 | 场景 | 自动动作 |
 |---|---|
 | 目标项目无 `AGENTS.md` | 复制极简 6 条 `AGENTS.md` 并自动填入本机 `fl-ai-universal` 路径（含空格自动加双引号，`--portable` 可保留占位符） |
 | 目标项目**已有 `AGENTS.md`** | **绝不覆盖原内容**：无托管标记则在末尾用分割线 `---` + 日期 + `fl-ai-universal` 起止注释块追加；已有追加块则原地刷新，**区块外全部字节（含混合 LF/CRLF）逐字节不变** |
 | 旧版全量 `AGENTS.md` 迁移 | 检测到旧版强制弹窗关键词时打印 `[MIGRATE-NEEDED]` 并列出具体行号；用户确认后附加 `--migrate-legacy` **仅精确移除完整旧弹窗行**，用户自定义的构建命令及其他行逐字节不变 |
-| 可选 Skill（默认**不装**） | 仅显式 `--with-human-sync` 才安装非阻断版 `.agents/skills/human-sync-gate/SKILL.md`（零全局污染）；支持 LF/CRLF 双哈希识别旧版官方 Skill——默认运行提示 `[LEGACY-FOUND]`，`--with-human-sync` 自动平滑升级，`--remove-human-sync` 仅安全卸载 Skill、绝不触碰 `AGENTS.md`（与 `--with-human-sync`、`--migrate-legacy` 互斥；用户自定义修改的 Skill 无 `--force` 时受保护；`--force` 严格限定在当前显式选定的操作上，绝不连带覆盖自定义 `AGENTS.md`） |
+| 可选 Skill（默认**不装**） | 仅显式 `--with-human-sync` 才安装非阻断版 `human-sync-gate/SKILL.md`（项目级或 `--global` 均适用）；支持 LF/CRLF 双哈希识别旧版官方 Skill——默认运行提示 `[LEGACY-FOUND]`，`--with-human-sync` 自动平滑升级，`--remove-human-sync` 仅安全卸载 Skill、绝不触碰规则文件（与 `--with-human-sync`、`--migrate-legacy` 互斥；自定义修改的 Skill 无 `--force` 时受保护；`--force` 严格限定在当前显式选定的操作上） |
+| **可选全局模式（`--global` / `--remove-global`）** | 仅在用户显式传 `--global` 时生效（与 `--target` / `--exclude-local-git` / `--migrate-legacy` 互斥）。写入前统一预检全部选中工具的路径边界与 UTF-8 解码（任一非 UTF-8 文件即零落盘退出 `2`）；仅识别独立成行、带 `scope: global` 且成对无嵌套的托管块，损坏标记跳过保护；Antigravity 以独立插件 `~/.gemini/config/plugins/fl-ai-universal` 安装（严格校验托管归属，即使 `--remove-global --force` 也不删未托管自定义插件；`--skip-agents --with-human-sync` 自动补齐必需 `plugin.json`）；`--remove-global` 一次性清理全部历史全局块与官方 Skill，保留用户额外文件/子目录及前后原始换行字节 |
 | 版本库探测与 `--exclude-local-git` | 复用 `safe_diff.probe_git_repo()`：普通仓与 linked worktree 均通过 `--git-path info/exclude` 写入本机排除（绝不动 `.gitignore`）；父仓子目录与坏 `.git`（`UNREADABLE`）自动跳过写排除文件；未建仓/无 Git 输出面向 AI 的白话提示且**绝不擅自 `git init`** |
-| 项目边界与零副作用防护 | 安装、升级、迁移、卸载及 `--dry-run` 均前置校验目标路径及其全部父目录，拒绝经符号链接或 Windows junction 越过项目边界；首行设 `sys.dont_write_bytecode = True`，`--dry-run` 在源/目标目录均不落盘（含零 `__pycache__`） |
+| 边界与零副作用防护 | 项目级与全局级安装、升级、迁移、卸载及 `--dry-run` 均前置校验目标路径及全部父目录，拒绝经符号链接或 Windows junction 越界；首行设 `sys.dont_write_bytecode = True`，`--dry-run` 零落盘（含零 `__pycache__`） |
 
 ```bash
+# 项目级按需接入（默认仅写 AGENTS.md，零全局污染）
 python -X utf8 scripts/setup_project.py --target /path/to/your-project --dry-run
 python -X utf8 scripts/setup_project.py --target /path/to/your-project
-# 按需开启/卸载可选防黑盒复习小助手（卸载仅动 Skill，与 --with-human-sync / --migrate-legacy 互斥）；旧版全量 AGENTS.md 定点迁移：
+# 按需开启/卸载项目级小助手（卸载仅动 Skill）；旧版全量 AGENTS.md 定点迁移：
 python -X utf8 scripts/setup_project.py --target /path/to/your-project --with-human-sync --exclude-local-git
 python -X utf8 scripts/setup_project.py --target /path/to/your-project --remove-human-sync
 python -X utf8 scripts/setup_project.py --target /path/to/your-project --migrate-legacy
+
+# 可选本机全局配置与一键干净卸载（可附带 --global-tools antigravity,codex）
+python -X utf8 scripts/setup_project.py --global --dry-run
+python -X utf8 scripts/setup_project.py --global
+python -X utf8 scripts/setup_project.py --global --with-human-sync
+python -X utf8 scripts/setup_project.py --global --remove-human-sync
+python -X utf8 scripts/setup_project.py --remove-global
 ```
 
 ---
