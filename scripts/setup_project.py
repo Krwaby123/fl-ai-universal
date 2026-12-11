@@ -13,10 +13,10 @@ Supports two explicit modes (never mixes them; default is project-local on deman
           line while keeping every remaining byte (including mixed LF/CRLF) intact.
      2. human-sync-gate skill (strictly OPT-IN via --with-human-sync):
         - Default install does NOT install any skill.
-        - Detects existing legacy official copies (LF & CRLF normalized SHA-256)
-          and reports [LEGACY-FOUND] on default runs, smoothly upgrades under
-          --with-human-sync, or removes under --remove-human-sync (protecting
-          user-modified skills unless --force).
+        - Detects older official copies by LF-normalized SHA-256 and reports
+          [PREVIOUS-FOUND] or [LEGACY-FOUND] on default runs. Upgrades under
+          --with-human-sync or removes under --remove-human-sync, protecting
+          user-modified skills unless --force.
      3. Shared Git repo probe (via safe_diff.probe_git_repo):
         - Correctly handles normal repos, linked worktrees (--git-path info/exclude),
           parent-repo subdirectories (never mutates parent info/exclude), broken
@@ -87,9 +87,12 @@ LEGACY_POPUP_RULE_LINE = (
 )
 LEGACY_POPUP_KEYWORDS = ("人脑防黑盒双路口", "弹出 1～2 道")
 
-# Official LF-normalized SHA-256 of the previous mandatory-popup SKILL.md.
+# Official LF-normalized SHA-256 of the legacy mandatory-popup SKILL.md.
 LEGACY_SKILL_LF_SHA256 = "1320f315ab7a27729cc304e61cfadf13f6223408586f3f1c624de0eec7b8fa9e"
 KNOWN_LEGACY_SKILL_HASHES = {LEGACY_SKILL_LF_SHA256}
+
+# Official non-blocking SKILL.md before the Gate 1 goals-and-scope recap.
+KNOWN_PREVIOUS_SKILL_HASHES = {"e07fe2484ed683c87531baac138c33e10c71c73a97d5f5da379750d225992510"}
 
 SKILL_REL_DIR = Path(".agents") / "skills" / "human-sync-gate"
 
@@ -109,7 +112,7 @@ ANTIGRAVITY_PLUGIN_VERSION = "1.0.0"
 
 @dataclass
 class Action:
-    op: str  # CREATE | APPEND | UPDATE | SKIP | REMOVE | MIGRATE-NEEDED | MIGRATE | LEGACY-FOUND
+    op: str  # CREATE | APPEND | UPDATE | SKIP | REMOVE | MIGRATE-NEEDED | MIGRATE | LEGACY-FOUND | PREVIOUS-FOUND
     path: str
     detail: str
 
@@ -704,16 +707,15 @@ def _sync_skill_file(
             kind = _classify_existing_skill(skill_dst, src_skill_bytes)
             if kind == "CURRENT":
                 actions.append(Action("SKIP", str(skill_dst), f"{scope_label.capitalize()} human-sync-gate skill already up-to-date"))
-            elif kind == "LEGACY":
+            elif kind in ("PREVIOUS", "LEGACY"):
                 if not dry_run:
                     _atomic_write_bytes(skill_dst, src_skill_bytes)
-                actions.append(
-                    Action(
-                        "UPDATE",
-                        str(skill_dst),
-                        f"Upgraded legacy official {scope_label} human-sync-gate skill to non-blocking version",
-                    )
+                detail = (
+                    f"Upgraded previous official non-blocking {scope_label} human-sync-gate skill"
+                    if kind == "PREVIOUS"
+                    else f"Upgraded legacy official {scope_label} human-sync-gate skill to non-blocking version"
                 )
+                actions.append(Action("UPDATE", str(skill_dst), detail))
             elif force_skill:
                 if not dry_run:
                     _atomic_write_bytes(skill_dst, src_skill_bytes)
@@ -731,7 +733,8 @@ def _sync_skill_file(
             actions.append(Action("SKIP", str(skill_dst), f"No {scope_label} human-sync-gate skill installed"))
         else:
             kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-            if kind in ("CURRENT", "LEGACY") or force_skill:
+            official_skill = kind in ("CURRENT", "PREVIOUS", "LEGACY")
+            if official_skill or force_skill:
                 if not dry_run:
                     skill_dst.unlink()
                     if prune_stop_dir is not None:
@@ -744,7 +747,7 @@ def _sync_skill_file(
                 skill_removed = True
                 reason = (
                     f"Removed official ({kind.lower()}) {scope_label} human-sync-gate skill"
-                    if kind in ("CURRENT", "LEGACY")
+                    if official_skill
                     else f"Removed customized {scope_label} human-sync-gate skill (--force)"
                 )
                 actions.append(Action("REMOVE", str(skill_dst), reason))
@@ -758,7 +761,15 @@ def _sync_skill_file(
                 )
     elif skill_exists:
         kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-        if kind == "LEGACY":
+        if kind == "PREVIOUS":
+            actions.append(
+                Action(
+                    "PREVIOUS-FOUND",
+                    str(skill_dst),
+                    f"Previous official non-blocking {scope_label} human-sync-gate skill is installed; pass --with-human-sync to upgrade or --remove-human-sync to uninstall",
+                )
+            )
+        elif kind == "LEGACY":
             actions.append(
                 Action(
                     "LEGACY-FOUND",
@@ -1395,10 +1406,12 @@ def _remove_exact_legacy_popup_lines(raw_text: str) -> tuple[str, int]:
 
 
 def _classify_existing_skill(skill_dst: Path, current_src_bytes: bytes) -> str:
-    """Return 'CURRENT' | 'LEGACY' | 'CUSTOM' based on LF-normalized SHA-256."""
+    """Return 'CURRENT' | 'PREVIOUS' | 'LEGACY' | 'CUSTOM' based on LF-normalized SHA-256."""
     dst_hash = _lf_sha256(skill_dst.read_bytes())
     if dst_hash == _lf_sha256(current_src_bytes):
         return "CURRENT"
+    if dst_hash in KNOWN_PREVIOUS_SKILL_HASHES:
+        return "PREVIOUS"
     if dst_hash in KNOWN_LEGACY_SKILL_HASHES:
         return "LEGACY"
     return "CUSTOM"
@@ -1606,16 +1619,15 @@ def setup_project(
             kind = _classify_existing_skill(skill_dst, src_skill_bytes)
             if kind == "CURRENT":
                 actions.append(Action("SKIP", str(skill_dst), "Project-local human-sync-gate skill already up-to-date"))
-            elif kind == "LEGACY":
+            elif kind in ("PREVIOUS", "LEGACY"):
                 if not dry_run:
                     _atomic_write_bytes(skill_dst, src_skill_bytes)
-                actions.append(
-                    Action(
-                        "UPDATE",
-                        str(skill_dst),
-                        "Upgraded legacy official human-sync-gate skill to non-blocking version",
-                    )
+                detail = (
+                    "Upgraded previous official non-blocking project-local human-sync-gate skill"
+                    if kind == "PREVIOUS"
+                    else "Upgraded legacy official human-sync-gate skill to non-blocking version"
                 )
+                actions.append(Action("UPDATE", str(skill_dst), detail))
             elif force_skill:
                 if not dry_run:
                     _atomic_write_bytes(skill_dst, src_skill_bytes)
@@ -1633,7 +1645,8 @@ def setup_project(
             actions.append(Action("SKIP", str(skill_dst), "No project-local human-sync-gate skill installed"))
         else:
             kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-            if kind in ("CURRENT", "LEGACY") or force_skill:
+            official_skill = kind in ("CURRENT", "PREVIOUS", "LEGACY")
+            if official_skill or force_skill:
                 if not dry_run:
                     skill_dst.unlink()
                     try:
@@ -1643,7 +1656,7 @@ def setup_project(
                 skill_removed = True
                 reason = (
                     f"Removed official ({kind.lower()}) human-sync-gate skill from target project"
-                    if kind in ("CURRENT", "LEGACY")
+                    if official_skill
                     else "Removed customized human-sync-gate skill (--force)"
                 )
                 actions.append(Action("REMOVE", str(skill_dst), reason))
@@ -1658,7 +1671,15 @@ def setup_project(
     elif skill_exists:
         # Default run does not install/delete skills, but transparently surfaces any installed legacy/existing skill.
         kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-        if kind == "LEGACY":
+        if kind == "PREVIOUS":
+            actions.append(
+                Action(
+                    "PREVIOUS-FOUND",
+                    str(skill_dst),
+                    "Previous official non-blocking project-local human-sync-gate skill is installed; pass --with-human-sync to upgrade or --remove-human-sync to uninstall",
+                )
+            )
+        elif kind == "LEGACY":
             actions.append(
                 Action(
                     "LEGACY-FOUND",

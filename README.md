@@ -43,7 +43,7 @@ python -X utf8 "<本仓路径>/scripts/setup_project.py" --target "<当前项目
 - **可选 · 防黑盒复习小助手**：无论选全局还是按需，默认均不装。询问是否附带 `--with-human-sync` 注册小助手：大改动前先给 1 屏人话摘要，平时干活或挂机绝不自动弹窗打断，仅在用户主动说「考我两题」时弹出 15 秒选择题帮记重点。
 - **旧版升级 · 仅预览出现提示时询问**：
   - 出现 `[MIGRATE-NEEDED]`：告知旧版自动弹窗条款的行号，经同意后执行 `--migrate-legacy` 定点删除该行，其余自定义内容完全保留。
-  - 出现 `[LEGACY-FOUND]`：用大白话询问将旧版防黑盒小助手直接卸载 `--remove-human-sync`，还是升级为不打断挂机的新版 `--with-human-sync`。注意：项目级清理旧 `AGENTS.md` 与卸载旧小助手不可混传同一命令，需分两次先后执行。
+  - 出现 `[PREVIOUS-FOUND]` 或 `[LEGACY-FOUND]`：若为 `[PREVIOUS-FOUND]`（上一版官方无弹窗小助手），用大白话询问是否平滑升级到最新版 `--with-human-sync` 或卸载 `--remove-human-sync`；若为 `[LEGACY-FOUND]`（旧版弹窗小助手等），询问直接卸载 `--remove-human-sync` 还是升级为不打断挂机的新版 `--with-human-sync`。注意：项目级清理旧 `AGENTS.md` 与卸载旧小助手不可混传同一命令，需分两次先后执行。
 - **可选 · 本地时光机**：仅项目级预览输出 `[VCS=NOT_A_REPO]` 时询问。用大白话说明这是本机备份，AI 改废文件可 1 秒还原且不上传云端。严禁擅自 `git init`，用户同意后必须等首次 commit 实际成功再告知已有可恢复版本；未装 Git 或不需要则自动走安全预览模式。
 
 #### 第 4 步 · 确认后执行与收尾

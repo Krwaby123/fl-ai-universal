@@ -24,14 +24,15 @@ Core principle: **Keep the human owner in control of data/state mental models wi
 
 ## Gate 1: Interactive Planning Contract Card (Non-Blocking Text)
 
-During an interactive design/planning turn where you are **already waiting for the user to approve a plan** (e.g., right after `/grill-me`) on a non-trivial feature:
+Use Gate 1 only for **medium or large changes** during interactive plan sign-off (e.g., right after `/grill-me` wraps up and before implementation begins). Small or obvious changes skip Gate 1 and can wrap up with `/grill-me` alone.
 
-1. Include **1 concise screen (<= 30 non-empty lines, zero code class/file names like `ServiceImpl`/`Mapper.xml`)** covering only:
-   - **核心数据与状态枚举**：核心实体/表/结构、中文状态名与码值（标明新增或废弃项）；
-   - **对象一生流转**：5～8 行纯中文箭头，标出合法流转、拦截点与不可逆终态；
+1. Post **1 concise screen (<= 30 non-empty lines, zero code class/file names like `ServiceImpl`/`Mapper.xml`)** in plain chat text (never call `ask_question` for Gate 1):
+   - **目标、问题与不做边界（用自己的话复述，≤5 行）**：用自己的话重述你理解的核心问题、最终目标、默认前提假设，以及明确不改或不做的范围（防 `/grill-me` 局部答对但全局跑偏）；
+   - **核心数据与状态枚举** *(涉及数据或状态变动时列出)*：核心实体/表/结构、中文状态名与码值（标明新增或废弃项）；
+   - **对象一生流转** *(涉及数据或状态变动时列出)*：5～8 行纯中文箭头，标出合法流转、拦截点与不可逆终态；
    - **绝不许破的 3 条底线**：最容易出事故或返工的不变量。
    - *(If the project uses `01-需求与设计.md`, write this into its top `### 0.1 30秒人话契约卡` section.)*
-2. Wait naturally for the user's go-ahead — do not add extra blocking modal rounds if the user already gave clear approval to proceed.
+2. If plan approval is pending, wait naturally in chat for the user's go-ahead; if the user already gave clear approval to proceed, execute without asking again.
 
 ---
 
