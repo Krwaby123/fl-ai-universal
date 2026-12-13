@@ -185,8 +185,8 @@ python -B -X utf8 "<REPO>/scripts/guard_diff_hook.py" --check "<待执行的命�
 
 | 客户端 | 协议单测覆盖 | 真机宿主端到端状态 |
 | :--- | :--- | :--- |
-| Antigravity | 已覆盖（`test_guard_diff_hook.py`） | 未修改本机宿主配置；待按需挂载后实测 |
-| Claude Code（`Bash\|PowerShell`） | 已覆盖（`test_guard_diff_hook.py`） | 未修改本机宿主配置；待按需挂载后实测 |
+| Antigravity | 已覆盖（`test_guard_diff_hook.py`） | 未修改本机宿主配置；待按需挂载后实测（CLI 与 IDE 建议分别核验） |
+| Claude Code（`Bash\|PowerShell`） | 已覆盖（`test_guard_diff_hook.py`） | 已在 Windows 本机实测 Bash / PowerShell 允许 / 拒绝（即时生效，移除配置后恢复放行） |
 | OpenAI Codex CLI（严锁 3 字段） | 已覆盖（`test_guard_diff_hook.py`） | 未修改本机宿主配置；待按需挂载后实测（须 `/hooks` 信任） |
 | Gemini CLI（`BeforeTool`） | 已覆盖（`test_guard_diff_hook.py`） | 未修改本机宿主配置；待按需挂载后实测 |
 | 通用 CLI / `--check` | 已覆盖（`test_guard_diff_hook.py`） | 已在本机实测允许 / 拒绝（`exit 0` / `exit 2`） |
