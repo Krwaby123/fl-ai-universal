@@ -1203,6 +1203,204 @@ class SetupProjectTest(unittest.TestCase):
             self.assertTrue((pdir4 / "rules").is_dir())
             self.assertFalse((pdir4 / "plugin.json").exists())
 
+    def test_handoff_dir_global_late_opt_in_update_clear_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".claude").mkdir(parents=True)  # Present, but NOT installed globally initially!
+
+            custom_handoff = base / "my-handoff-a"
+            custom_handoff_b = base / "my-handoff-b"
+
+            # 1. Initial --global --dry-run reports [HANDOFF=UNCONFIGURED] without writing anything.
+            p_probe = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--global", "--global-tools", "antigravity,codex", "--home", str(fake_home), "--dry-run",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_probe.returncode, p_probe.stderr)
+            self.assertIn("[HANDOFF=UNCONFIGURED]", p_probe.stdout)
+            self.assertFalse((fake_home / ".config").exists())
+
+            # 2. User installs --global WITHOUT handoff first (only Antigravity + Codex).
+            p_init = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--global", "--global-tools", "antigravity,codex", "--home", str(fake_home),
+                    "--date", "2026-12-14",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_init.returncode, p_init.stderr)
+            ag_rules = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR / "rules" / "AGENTS.md"
+            codex_rules = fake_home / ".codex" / "AGENTS.md"
+            claude_rules = fake_home / ".claude" / "CLAUDE.md"
+            self.assertTrue(ag_rules.is_file())
+            self.assertTrue(codex_rules.is_file())
+            self.assertFalse(claude_rules.exists())
+            self.assertNotIn("handoff.py", ag_rules.read_text(encoding="utf-8"))
+            self.assertNotIn("handoff.py", codex_rules.read_text(encoding="utf-8"))
+
+            # 3. Later, user opts in via standalone --handoff-dir --dry-run (no files created yet).
+            p_late_dry = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--handoff-dir", str(custom_handoff), "--home", str(fake_home), "--dry-run",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_late_dry.returncode, p_late_dry.stderr)
+            self.assertIn("[HANDOFF=PREVIEW]", p_late_dry.stdout)
+            self.assertIn("[HANDOFF-SYNC]", p_late_dry.stdout)
+            self.assertFalse(custom_handoff.exists())
+            self.assertFalse((fake_home / ".config" / "fl-ai-universal" / "handoff.json").exists())
+
+            # 4. Execute standalone --handoff-dir: creates dir + handoff.json, updates ONLY installed global tools (NOT Claude!).
+            p_late = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--handoff-dir", str(custom_handoff), "--home", str(fake_home), "--date", "2026-12-14",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_late.returncode, p_late.stderr)
+            self.assertIn("[HANDOFF=CONFIGURED]", p_late.stdout)
+            self.assertTrue(custom_handoff.is_dir())
+            self.assertTrue((fake_home / ".config" / "fl-ai-universal" / "handoff.json").is_file())
+            self.assertIn(custom_handoff.resolve().as_posix(), ag_rules.read_text(encoding="utf-8"))
+            self.assertIn(custom_handoff.resolve().as_posix(), codex_rules.read_text(encoding="utf-8"))
+            self.assertFalse(claude_rules.exists(), "Standalone --handoff-dir must NOT install into uninstalled tools")
+
+            # Put a historical handoff file inside custom_handoff to ensure it is NEVER deleted.
+            history_file = custom_handoff / "2026-12-14-demo" / "01-plan-gemini.md"
+            history_file.parent.mkdir(parents=True)
+            history_file.write_text("# Important History\n", encoding="utf-8")
+
+            # 5. Routine --global upgrade without --handoff-dir MUST preserve existing configured handoff path.
+            p_upgrade = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--global", "--global-tools", "antigravity,codex", "--home", str(fake_home), "--date", "2026-12-15",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_upgrade.returncode, p_upgrade.stderr)
+            self.assertIn("[HANDOFF=CONFIGURED]", p_upgrade.stdout)
+            self.assertIn(custom_handoff.resolve().as_posix(), ag_rules.read_text(encoding="utf-8"))
+
+            # 6. Change handoff directory via standalone --handoff-dir <new_path>.
+            p_change = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--handoff-dir", str(custom_handoff_b), "--home", str(fake_home), "--date", "2026-12-15",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_change.returncode, p_change.stderr)
+            self.assertTrue(custom_handoff_b.is_dir())
+            self.assertIn(custom_handoff_b.resolve().as_posix(), ag_rules.read_text(encoding="utf-8"))
+            self.assertTrue(history_file.is_file(), "Changing handoff dir must preserve old directory and files")
+
+            # 7. Standalone --clear-handoff-dir removes config & strips global Rule 5 note, keeping user folders intact.
+            p_clear = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--clear-handoff-dir", "--home", str(fake_home), "--date", "2026-12-15",
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_clear.returncode, p_clear.stderr)
+            self.assertIn("[HANDOFF=CLEARED]", p_clear.stdout)
+            self.assertFalse((fake_home / ".config" / "fl-ai-universal" / "handoff.json").exists())
+            self.assertNotIn("handoff.py", ag_rules.read_text(encoding="utf-8"))
+            self.assertNotIn("handoff.py", codex_rules.read_text(encoding="utf-8"))
+            self.assertTrue(history_file.is_file())
+            self.assertTrue(custom_handoff_b.is_dir())
+
+            # 8. Re-enable with 'default' (~/.fl-ai-handoff), then test partial vs full --remove-global.
+            p_def = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--handoff-dir", "default", "--home", str(fake_home),
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_def.returncode, p_def.stderr)
+            default_dir = fake_home / ".fl-ai-handoff"
+            self.assertTrue(default_dir.is_dir())
+            default_note = default_dir / "keep.md"
+            default_note.write_text("keep me\n", encoding="utf-8")
+
+            # Partial --remove-global --global-tools codex keeps handoff.json for Antigravity.
+            p_rm_partial = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--remove-global", "--global-tools", "codex", "--home", str(fake_home),
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_rm_partial.returncode, p_rm_partial.stderr)
+            self.assertTrue((fake_home / ".config" / "fl-ai-universal" / "handoff.json").is_file())
+
+            # Full --remove-global removes handoff.json while keeping ~/.fl-ai-handoff files intact.
+            p_rm_full = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--remove-global", "--home", str(fake_home),
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_rm_full.returncode, p_rm_full.stderr)
+            self.assertIn("[HANDOFF=REMOVE]", p_rm_full.stdout)
+            self.assertFalse((fake_home / ".config" / "fl-ai-universal" / "handoff.json").exists())
+            self.assertTrue(default_note.is_file())
+
+    def test_handoff_dir_project_mode_isolation_and_bad_cli_combinations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            proj = base / "my-proj"
+            proj.mkdir()
+            ext_handoff = base / "ext-handoff"
+
+            # Project mode + --handoff-dir saves config under $HOME and NEVER writes personal path into project AGENTS.md.
+            p_proj = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--target", str(proj), "--handoff-dir", str(ext_handoff), "--home", str(fake_home),
+                ],
+                text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+            )
+            self.assertEqual(0, p_proj.returncode, p_proj.stderr)
+            self.assertTrue(ext_handoff.is_dir())
+            self.assertTrue((fake_home / ".config" / "fl-ai-universal" / "handoff.json").is_file())
+            proj_agents = (proj / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertNotIn("ext-handoff", proj_agents, "Project AGENTS.md must stay free of personal handoff paths")
+
+            # Dangerous handoff dirs & conflicting CLI combinations must exit 2 before writes.
+            fs_root = Path(base.anchor) if base.anchor else Path("/")
+            bad_cmds = [
+                ["--target", str(proj), "--handoff-dir", str(proj / "inside"), "--home", str(fake_home)],
+                ["--handoff-dir", str(fs_root), "--home", str(fake_home)],
+                ["--handoff-dir", "~", "--home", str(fake_home)],
+                ["--remove-global", "--handoff-dir", str(ext_handoff), "--home", str(fake_home)],
+                ["--global", "--remove-human-sync", "--handoff-dir", str(ext_handoff), "--home", str(fake_home)],
+                ["--handoff-dir", str(ext_handoff), "--clear-handoff-dir", "--home", str(fake_home)],
+                ["--handoff-dir", str(ext_handoff), "--global-tools", "codex", "--home", str(fake_home)],
+                ["--target", str(proj), "--home", str(fake_home)],
+            ]
+            for extra in bad_cmds:
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"), *extra],
+                    text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
+                )
+                self.assertEqual(2, proc.returncode, f"Expected exit 2 for {extra}, got {proc.returncode}: {proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

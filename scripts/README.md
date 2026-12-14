@@ -10,7 +10,8 @@
 - **项目级默认安全追加与原地刷新**：无 `AGENTS.md` 时复制并填入本机仓路径（`--portable` 保留占位符）；已有 `AGENTS.md` 时绝不覆盖——无托管块则在末尾追加托管注释块，已有托管块则原地刷新，区块外字节（含混合 LF/CRLF）保持不变。
 - **防误用与零副作用**：禁止将 `fl-ai-universal` 自身目录作为 `--target`；`--dry-run` 严格零落盘（含零 `__pycache__`）；拒绝经符号链接/Windows junction 越界；绝不擅自 `git init`。
 - **可选小助手（默认不装）**：显式传 `--with-human-sync` 安装或升级，`--remove-human-sync` 仅卸载小助手不动规则文件；自定义修改过的小助手默认受保护（需 `--force`）。项目级 `--remove-human-sync` 与 `--with-human-sync`、`--migrate-legacy` 互斥（`--migrate-legacy` 与 `--with-human-sync` 可合用）。
-- **全局装卸与卸载范围**：`--global` 仅向本机已安装的客户端（Antigravity 独立插件 / Codex / Claude Code / Gemini CLI）写入托管规则，可用 `--global-tools antigravity,codex` 限定；`--remove-global` 一次性卸载全部托管全局规则、插件与官方小助手，但**不会动手工注册的 `guard_diff_hook.py` Hook**。
+- **全局装卸与卸载范围**：`--global` 仅向本机已安装的客户端（Antigravity 独立插件 / Codex / Claude Code / Gemini CLI）写入托管规则，可用 `--global-tools antigravity,codex` 限定；`--remove-global` 一次性卸载全部托管全局规则、插件、官方小助手与本机交接路径配置（绝不删用户历史交接文档），但**不会动手工注册的 `guard_diff_hook.py` Hook**。
+- **可选本机交接目录（默认不配，随时可补配）**：`--handoff-dir <目录或default>` 将交接根目录写入本机 `~/.config/fl-ai-universal/handoff.json`（`default` 等价于 `~/.fl-ai-handoff`）并安全自动建目录；项目级 `--target` 永不把个人路径写进项目 `AGENTS.md`；独立执行 `--handoff-dir` 或 `--clear-handoff-dir` 会自动同步刷新本机已装全局规则，绝不新装未启用工具，也绝不删历史交接文件。
 - **版本库本机排除**：`--exclude-local-git` 仅写当前仓库的 `info/exclude`（含 linked worktree），绝不改 `.gitignore`；父仓子目录与坏 `.git` 自动跳过。
 
 ```bash
@@ -21,12 +22,18 @@ python -X utf8 scripts/setup_project.py --target /path/to/project --with-human-s
 python -X utf8 scripts/setup_project.py --target /path/to/project --remove-human-sync
 python -X utf8 scripts/setup_project.py --target /path/to/project --migrate-legacy
 
-# 全局级：预览 / 安装 / 装卸小助手 / 一键卸载托管全局项
+# 全局级：预览 / 安装（可选附带交接目录）/ 装卸小助手 / 一键卸载托管全局项
 python -X utf8 scripts/setup_project.py --global --dry-run
 python -X utf8 scripts/setup_project.py --global --global-tools antigravity,codex
+python -X utf8 scripts/setup_project.py --global --handoff-dir default
 python -X utf8 scripts/setup_project.py --global --with-human-sync
 python -X utf8 scripts/setup_project.py --global --remove-human-sync
 python -X utf8 scripts/setup_project.py --remove-global
+
+# 事后独立补配 / 修改 / 取消本机交接目录（无需重选全局/项目，自动同步已装全局规则）
+python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff --dry-run
+python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff
+python -X utf8 scripts/setup_project.py --clear-handoff-dir
 ```
 
 ---
@@ -62,7 +69,32 @@ python -X utf8 scripts/safe_diff.py --repo /path/to/plain-dir --recent-minutes 3
 
 ---
 
-## 三、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
+## 三、`handoff.py` — 跨模型仓外文件交接守卫
+
+核心行为与物理边界：
+- **4 级跨机自动解析（绝不污染项目 Git）**：`--dir` > 环境变量 `FL_AI_HANDOFF_DIR` > 本机 `~/.config/fl-ai-universal/handoff.json` > 默认 `~/.fl-ai-handoff`。
+- **物理防越界与防呆拦截**：绝不读取或列举 `<handoff-dir>` 的上层目录；拒绝把盘符/文件系统根（`D:\`、`/`）、用户主目录本身（`~`）、工具仓自身、目标仓库内部或包含目标仓库的父目录设成交接根目录；跳过并拦截符号链接、Windows junction 与 `..` 路径穿越。
+- **只读与写时自动建目录**：`status` / `latest` / `read` 严格只读（目录不存在时不建目录，输出 `[HANDOFF=EMPTY]`）；`next` 在通过安全校验后自动创建缺失的交接根目录与任务子目录，并通过 `O_EXCL` 独占写入防止覆写前序文件，按全局递增序号（`01`、`02`、`03`…）顺延，所有读输出硬封顶 12 KB UTF-8。
+- **多仓库精准隔离**：任务目录写入 `.handoff-meta.json` 记录对应仓库，`latest --repo .` 优先命中当前仓库最新任务；若仅存在其他仓库任务则返回 `[REPO-MATCH=NONE]` 列清单，绝不串仓误读。
+
+```bash
+# 只读查看当前本机交接根目录与任务清单
+python -X utf8 scripts/handoff.py status --repo .
+
+# 只读定位当前仓库最新任务与最新交接稿（附 --read 同时输出正文，硬封顶 12 KB）
+python -X utf8 scripts/handoff.py latest --repo . --read
+
+# 只读查看指定历史文件
+python -X utf8 scripts/handoff.py read --task 2026-12-14-my-task --file 01-plan-gemini.md
+
+# 分配并独占写入下一个递增编号文件（首轮传 --task，续轮凭 --repo . 自动复用同仓任务）
+python -X utf8 scripts/handoff.py next --repo . --task my-task --stage plan --model gemini --write-stdin
+python -X utf8 scripts/handoff.py next --repo . --stage review --model claude --dry-run
+```
+
+---
+
+## 四、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
 
 定位：轻量级习惯纠偏器（单文件纯标准库、≤250 行、不执行待检命令、不调用 Git、不改任何用户配置），**不是安全沙箱**。
 
@@ -193,7 +225,7 @@ python -B -X utf8 "<REPO>/scripts/guard_diff_hook.py" --check "<待执行的命�
 
 ---
 
-## 四、运行全量单元测试
+## 五、运行全量单元测试
 
 ```bash
 python -X utf8 -m unittest discover -s scripts -p "test_*.py" -v

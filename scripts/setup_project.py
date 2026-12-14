@@ -52,6 +52,14 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from handoff import (  # noqa: E402
+    DEFAULT_HANDOFF_DIR_NAME,
+    clear_handoff_config,
+    get_handoff_config_path,
+    load_handoff_config,
+    save_handoff_config,
+    validate_handoff_root,
+)
 from safe_diff import FILE_ATTRIBUTE_REPARSE_POINT, GitProbeResult, probe_git_repo  # noqa: E402
 
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
@@ -288,10 +296,16 @@ def build_append_agents_block(source_ref: str, stamp: str) -> str:
     )
 
 
-def build_global_rules_body(template_text: str, source_ref: str) -> str:
+def build_global_rules_body(
+    template_text: str,
+    source_ref: str,
+    *,
+    handoff_dir: str | None = None,
+) -> str:
     """Derive global user-level rules from AGENTS.md with project-overrides-global precedence."""
     safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
     multi_agent_ref = _format_cmd_path(f"{source_ref}/multi-agent.md")
+    handoff_script_ref = _format_cmd_path(f"{source_ref}/scripts/handoff.py")
     lines: list[str] = []
     for raw_line in template_text.splitlines():
         if raw_line.startswith("# ") or raw_line.startswith("> "):
@@ -305,6 +319,13 @@ def build_global_rules_body(template_text: str, source_ref: str) -> str:
         line = raw_line.replace("<fl-ai-universal>/scripts/safe_diff.py", safe_diff_ref)
         line = line.replace("<fl-ai-universal>/multi-agent.md", multi_agent_ref)
         line = line.replace("<fl-ai-universal>", source_ref)
+        if handoff_dir and raw_line.startswith("5. "):
+            handoff_dir_ref = _format_cmd_path(handoff_dir)
+            suffix = (
+                f"；本机仓外交接目录：`{handoff_dir_ref}`"
+                f"（仅明确交接/评审时通过 `python -X utf8 {handoff_script_ref}` 读写，日常不碰）。"
+            )
+            line = (line[:-1] + suffix) if line.endswith("。") else (line + suffix)
         lines.append(line)
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -313,8 +334,14 @@ def build_global_rules_body(template_text: str, source_ref: str) -> str:
     return "\n".join(lines)
 
 
-def build_global_plugin_agents_content(template_text: str, source_ref: str, stamp: str) -> str:
-    body = build_global_rules_body(template_text, source_ref)
+def build_global_plugin_agents_content(
+    template_text: str,
+    source_ref: str,
+    stamp: str,
+    *,
+    handoff_dir: str | None = None,
+) -> str:
+    body = build_global_rules_body(template_text, source_ref, handoff_dir=handoff_dir)
     return (
         f"# {REPO_NAME} 全局通用底线\n\n"
         f"{body}\n\n"
@@ -322,8 +349,14 @@ def build_global_plugin_agents_content(template_text: str, source_ref: str, stam
     )
 
 
-def build_global_managed_block(template_text: str, source_ref: str, stamp: str) -> str:
-    body = build_global_rules_body(template_text, source_ref)
+def build_global_managed_block(
+    template_text: str,
+    source_ref: str,
+    stamp: str,
+    *,
+    handoff_dir: str | None = None,
+) -> str:
+    body = build_global_rules_body(template_text, source_ref, handoff_dir=handoff_dir)
     return (
         f"<!-- fl-ai-universal:start | scope: global | source: {REPO_NAME} | date: {stamp} -->\n"
         f"## {REPO_NAME} 全局通用底线（{stamp} · 来自 {REPO_NAME}）\n\n"
@@ -797,6 +830,179 @@ def _sync_skill_file(
     return actions, skill_removed
 
 
+def _resolve_handoff_preflight(
+    source_root: Path,
+    home_resolved: Path,
+    *,
+    handoff_dir: str | None = None,
+    clear_handoff_dir: bool = False,
+    target_repo_root: Path | None = None,
+) -> Path | None:
+    """Pre-flight validate handoff_dir or read existing config without writing anything."""
+    if handoff_dir is not None and clear_handoff_dir:
+        raise ValueError("--handoff-dir and --clear-handoff-dir are mutually exclusive.")
+    if clear_handoff_dir:
+        # Validate config path boundary before any mutation.
+        get_handoff_config_path(home_resolved)
+        return None
+    if handoff_dir is not None:
+        validated = validate_handoff_root(
+            handoff_dir,
+            home_resolved,
+            tool_repo_root=source_root,
+            target_repo_root=target_repo_root,
+        )
+        get_handoff_config_path(home_resolved)
+        return validated
+    return load_handoff_config(home_resolved)
+
+
+def _apply_handoff_config(
+    home_resolved: Path,
+    *,
+    validated_handoff: Path | None,
+    set_handoff: bool,
+    clear_handoff_dir: bool,
+    dry_run: bool,
+) -> list[Action]:
+    """Create/update or clear machine-local handoff config (never deletes user handoff files)."""
+    actions: list[Action] = []
+    if clear_handoff_dir:
+        cfg_path, op = clear_handoff_config(home_resolved, dry_run=dry_run)
+        if op == "REMOVE":
+            actions.append(
+                Action(
+                    "REMOVE",
+                    str(cfg_path),
+                    "Cleared machine-local handoff directory config (preserved any existing handoff files)",
+                )
+            )
+        else:
+            actions.append(Action("SKIP", str(cfg_path), "No machine-local handoff directory config present"))
+        return actions
+
+    if set_handoff and validated_handoff is not None:
+        if validated_handoff.exists():
+            actions.append(
+                Action("SKIP", str(validated_handoff), "Out-of-repo handoff root directory already exists")
+            )
+        else:
+            if not dry_run:
+                validated_handoff.mkdir(parents=True, exist_ok=True)
+            actions.append(
+                Action("CREATE", str(validated_handoff), "Created out-of-repo handoff root directory")
+            )
+        cfg_path, cfg_op = save_handoff_config(home_resolved, validated_handoff, dry_run=dry_run)
+        if cfg_op == "CREATE":
+            detail = f"Saved machine-local handoff directory config ({validated_handoff.as_posix()})"
+        elif cfg_op == "UPDATE":
+            detail = f"Updated machine-local handoff directory config ({validated_handoff.as_posix()})"
+        else:
+            detail = f"Machine-local handoff directory config already up-to-date ({validated_handoff.as_posix()})"
+        actions.append(Action(cfg_op, str(cfg_path), detail))
+    return actions
+
+
+def _detect_installed_global_tools(home_resolved: Path) -> list[str]:
+    """Return global tool IDs that already have an active, managed fl-ai-universal global installation."""
+    installed: list[str] = []
+    for tool_id in GLOBAL_TOOL_ORDER:
+        spec = GLOBAL_TOOL_SPECS[tool_id]
+        if not _rel_path_exists_no_follow(home_resolved, spec.detect_rel_dir):
+            continue
+        detect_dir = home_resolved / spec.detect_rel_dir
+        try:
+            st = os.stat(detect_dir, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        if spec.mode == "antigravity_plugin":
+            assert spec.plugin_rel_dir is not None
+            try:
+                _validate_rel_path(home_resolved, spec.plugin_rel_dir, boundary_label="home", expect_file=False)
+                plugin_dir = home_resolved / spec.plugin_rel_dir
+                if not plugin_dir.is_dir():
+                    continue
+                plugin_json_dst = _validate_rel_path(
+                    home_resolved, spec.plugin_rel_dir / "plugin.json", boundary_label="home", expect_file=True
+                )
+                rules_dst = _validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True)
+                nested_found = any(
+                    _validate_rel_path(
+                        home_resolved, spec.plugin_rel_dir / rel_nested, boundary_label="home", expect_file=True
+                    ).is_file()
+                    for rel_nested in ANTIGRAVITY_NESTED_MANIFEST_RELS
+                )
+                manifest_text = _read_utf8_strict(plugin_json_dst, "Antigravity plugin manifest") if plugin_json_dst.is_file() else None
+                rules_text = _read_utf8_strict(rules_dst, "Antigravity global rules file") if rules_dst.is_file() else None
+            except (ValueError, OSError):
+                continue
+            if rules_text is not None and _inspect_antigravity_plugin(
+                plugin_dir, rules_text, manifest_text, nested_manifest_exists=nested_found
+            ) == "MANAGED":
+                installed.append(tool_id)
+        else:
+            try:
+                rules_dst = _validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True)
+                if not rules_dst.is_file():
+                    continue
+                rules_text = _read_utf8_strict(rules_dst, f"{spec.display_name} global rule file")
+            except (ValueError, OSError):
+                continue
+            spans, parse_err = _parse_managed_blocks(rules_text)
+            if parse_err is None and any(s.is_global for s in spans):
+                installed.append(tool_id)
+    return installed
+
+
+def configure_handoff_standalone(
+    source_root: Path,
+    home_dir: Path,
+    *,
+    handoff_dir: str | None = None,
+    clear_handoff_dir: bool = False,
+    dry_run: bool = False,
+    portable: bool = False,
+    stamp: str | None = None,
+) -> tuple[list[Action], Path | None, list[GlobalToolSpec]]:
+    """Standalone opt-in, update, or clear for machine-local handoff dir (syncs any already-installed global rules)."""
+    if handoff_dir is None and not clear_handoff_dir:
+        raise ValueError("Either --handoff-dir or --clear-handoff-dir must be specified.")
+    src = source_root.resolve()
+    home_resolved = home_dir.resolve()
+    if not home_resolved.is_dir():
+        raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
+
+    validated_handoff = _resolve_handoff_preflight(
+        src,
+        home_resolved,
+        handoff_dir=handoff_dir,
+        clear_handoff_dir=clear_handoff_dir,
+    )
+    actions = _apply_handoff_config(
+        home_resolved,
+        validated_handoff=validated_handoff,
+        set_handoff=handoff_dir is not None,
+        clear_handoff_dir=clear_handoff_dir,
+        dry_run=dry_run,
+    )
+    installed_tools = _detect_installed_global_tools(home_resolved)
+    synced_specs: list[GlobalToolSpec] = []
+    if installed_tools:
+        _, synced_specs = setup_global(
+            src,
+            home_resolved,
+            tools=installed_tools,
+            dry_run=dry_run,
+            portable=portable,
+            stamp=stamp,
+            actions_out=actions,
+            _effective_handoff_override=(True, validated_handoff),
+        )
+    return actions, validated_handoff, synced_specs
+
+
 def setup_global(
     source_root: Path,
     home_dir: Path,
@@ -809,11 +1015,16 @@ def setup_global(
     skip_agents: bool = False,
     force: bool = False,
     stamp: str | None = None,
+    handoff_dir: str | None = None,
+    clear_handoff_dir: bool = False,
     actions_out: list[Action] | None = None,
+    _effective_handoff_override: tuple[bool, Path | None] | None = None,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
     """Install or update fl-ai-universal globally in detected AI tool directories."""
     if with_human_sync and remove_human_sync:
         raise ValueError("--with-human-sync and --remove-human-sync are mutually exclusive.")
+    if handoff_dir is not None and clear_handoff_dir:
+        raise ValueError("--handoff-dir and --clear-handoff-dir are mutually exclusive.")
 
     src = source_root.resolve()
     home_resolved = home_dir.resolve()
@@ -838,12 +1049,35 @@ def setup_global(
     force_rules = force and not (with_human_sync or remove_human_sync) and not effective_skip_rules
     skill_only_mode = effective_skip_rules and (with_human_sync or remove_human_sync)
 
+    has_handoff_mutation = (handoff_dir is not None or clear_handoff_dir) and _effective_handoff_override is None
+    if _effective_handoff_override is not None:
+        resolved_handoff = _effective_handoff_override[1]
+    elif not effective_skip_rules or has_handoff_mutation:
+        resolved_handoff = _resolve_handoff_preflight(
+            src,
+            home_resolved,
+            handoff_dir=handoff_dir,
+            clear_handoff_dir=clear_handoff_dir,
+        )
+    else:
+        resolved_handoff = None
+
     selected_specs, skip_actions = _detect_global_tools(
         home_resolved, tools, for_remove=False, skill_only=skill_only_mode
     )
     actions = actions_out if actions_out is not None else []
     actions.extend(skip_actions)
     if not selected_specs:
+        if has_handoff_mutation:
+            actions.extend(
+                _apply_handoff_config(
+                    home_resolved,
+                    validated_handoff=resolved_handoff,
+                    set_handoff=handoff_dir is not None,
+                    clear_handoff_dir=clear_handoff_dir,
+                    dry_run=dry_run,
+                )
+            )
         return actions, selected_specs
 
     # Pre-flight validation + strict UTF-8 decoding across ALL selected tools BEFORE any file write.
@@ -889,9 +1123,25 @@ def setup_global(
 
         validated.append((spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found))
 
+    if has_handoff_mutation:
+        actions.extend(
+            _apply_handoff_config(
+                home_resolved,
+                validated_handoff=resolved_handoff,
+                set_handoff=handoff_dir is not None,
+                clear_handoff_dir=clear_handoff_dir,
+                dry_run=dry_run,
+            )
+        )
+
+    handoff_rule_ref = None if (portable or resolved_handoff is None) else resolved_handoff.as_posix()
     plugin_json_content = build_antigravity_plugin_json()
-    plugin_rules_content = build_global_plugin_agents_content(template_text, source_ref, date_str)
-    managed_block = build_global_managed_block(template_text, source_ref, date_str)
+    plugin_rules_content = build_global_plugin_agents_content(
+        template_text, source_ref, date_str, handoff_dir=handoff_rule_ref
+    )
+    managed_block = build_global_managed_block(
+        template_text, source_ref, date_str, handoff_dir=handoff_rule_ref
+    )
 
     for spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found in validated:
         if spec.mode == "antigravity_plugin":
@@ -1122,7 +1372,18 @@ def remove_global(
     selected_specs, skip_actions = _detect_global_tools(home_resolved, tools, for_remove=True)
     actions = actions_out if actions_out is not None else []
     actions.extend(skip_actions)
+    handoff_cfg_path = get_handoff_config_path(home_resolved) if tools is None else None
     if not selected_specs:
+        if handoff_cfg_path is not None and handoff_cfg_path.is_file():
+            cfg_path, op = clear_handoff_config(home_resolved, dry_run=dry_run)
+            if op == "REMOVE":
+                actions.append(
+                    Action(
+                        "REMOVE",
+                        str(cfg_path),
+                        "Removed machine-local handoff directory config (preserved any existing handoff files)",
+                    )
+                )
         return actions, selected_specs
 
     # Pre-flight validation + strict UTF-8 decoding across ALL selected tools BEFORE any file mutation.
@@ -1307,6 +1568,17 @@ def remove_global(
                 )
                 actions.extend(skill_actions)
 
+    if handoff_cfg_path is not None and handoff_cfg_path.is_file():
+        cfg_path, op = clear_handoff_config(home_resolved, dry_run=dry_run)
+        if op == "REMOVE":
+            actions.append(
+                Action(
+                    "REMOVE",
+                    str(cfg_path),
+                    "Removed machine-local handoff directory config (preserved any existing handoff files)",
+                )
+            )
+
     return actions, selected_specs
 
 
@@ -1375,6 +1647,90 @@ def format_global_hints(
     return hints
 
 
+def format_handoff_hints(
+    home_dir: Path,
+    *,
+    handoff_dir_arg: str | None = None,
+    clear_handoff_dir: bool = False,
+    is_remove_global: bool = False,
+    is_skill_uninstall: bool = False,
+    dry_run: bool = False,
+    actions: list[Action] | None = None,
+    synced_specs: list[GlobalToolSpec] | None = None,
+) -> list[str]:
+    hints: list[str] = []
+    action_list = actions or []
+    if is_remove_global:
+        removed_cfg = any(
+            a.op == "REMOVE" and "handoff.json" in a.path.replace("\\", "/")
+            for a in action_list
+        )
+        if removed_cfg:
+            verb = "将一并清除" if dry_run else "已一并清除"
+            hints.append(
+                f"[HANDOFF=REMOVE] 本机跨模型交接目录配置{verb}（绝不删除你原有的交接文件夹与历史文档）。"
+            )
+        return hints
+
+    if is_skill_uninstall:
+        return hints
+
+    if synced_specs:
+        names = ", ".join(f"{s.display_name} ({s.tool_id})" for s in synced_specs)
+        verb = "将同步刷新" if dry_run else "已同步刷新"
+        hints.append(f"[HANDOFF-SYNC] {verb}本机已安装的全局规则（仅更新交接路径，不新装未启用工具）：{names}")
+
+    if clear_handoff_dir:
+        if dry_run:
+            hints.append(
+                "[HANDOFF=PREVIEW-CLEAR] 确认去掉 --dry-run 后，将清除本机交接目录配置并同步清理已装全局规则中的交接路径（绝不删除你的历史交接文件夹与文档）。"
+            )
+        else:
+            hints.append(
+                "[HANDOFF=CLEARED] 已清除本机交接目录配置（历史交接文件夹与文档完整保留；日后随时可用 --handoff-dir <目录或default> 重新开启）。"
+            )
+        return hints
+
+    if handoff_dir_arg is not None:
+        resolved_label = handoff_dir_arg
+        for a in action_list:
+            if "handoff.json" in a.path.replace("\\", "/") and "(" in a.detail and ")" in a.detail:
+                resolved_label = a.detail.rsplit("(", 1)[-1].rstrip(")")
+                break
+        if dry_run:
+            hints.append(
+                f"[HANDOFF=PREVIEW] 确认去掉 --dry-run 后，将启用本机跨模型文件交接目录：{resolved_label}"
+                "（仅保存于 ~/.config/fl-ai-universal/handoff.json，绝不写入项目仓 Git；日后随时可用 --handoff-dir 修改或 --clear-handoff-dir 取消）。"
+            )
+        else:
+            hints.append(
+                f"[HANDOFF=CONFIGURED] 本机跨模型文件交接目录已生效：{resolved_label}"
+                "（日后随时可用 --handoff-dir <新路径> 修改，或 --clear-handoff-dir 取消，绝不删历史交接文档）。"
+            )
+        return hints
+
+    try:
+        configured = load_handoff_config(home_dir)
+    except (ValueError, OSError) as exc:
+        hints.append(
+            f"[HANDOFF=ERROR] 检测到本机交接配置文件异常（{exc}）；可用 --handoff-dir <目录> 重建或 --clear-handoff-dir 清除。"
+        )
+        return hints
+
+    if configured is not None:
+        hints.append(
+            f"[HANDOFF=CONFIGURED] 本机跨模型文件交接目录已配置：{configured.as_posix()}"
+            "（日后随时可用 --handoff-dir <新路径> 修改，或 --clear-handoff-dir 取消）。"
+        )
+    else:
+        hints.append(
+            f"[HANDOFF=UNCONFIGURED] 可选功能未开启：本机尚未配置跨模型文件交接目录。"
+            f"首次拉取/配置时请用 1 句大白话询问用户是否开启（默认建议 ~/{DEFAULT_HANDOFF_DIR_NAME}，也可自定义如 D:/ai-handoff；"
+            "不需要可直接跳过、零额外开销，日后随时对 AI 说「帮我补配交接目录」或执行 --handoff-dir <目录或default> 即可补开）。"
+        )
+    return hints
+
+
 def _normalize_ignoring_date(text: str) -> str:
     return DATE_STRIP_RE.sub("YYYY-MM-DD", text.replace("\r\n", "\n").strip())
 
@@ -1431,11 +1787,16 @@ def setup_project(
     force: bool = False,
     stamp: str | None = None,
     probe: GitProbeResult | None = None,
+    handoff_dir: str | None = None,
+    clear_handoff_dir: bool = False,
+    home_dir: Path | None = None,
 ) -> tuple[list[Action], GitProbeResult]:
     if with_human_sync and remove_human_sync:
         raise ValueError("--with-human-sync and --remove-human-sync are mutually exclusive.")
     if remove_human_sync and migrate_legacy:
         raise ValueError("--remove-human-sync and --migrate-legacy are mutually exclusive; run them separately.")
+    if handoff_dir is not None and clear_handoff_dir:
+        raise ValueError("--handoff-dir and --clear-handoff-dir are mutually exclusive.")
 
     src = source_root.resolve()
     dst = target_root.resolve()
@@ -1450,6 +1811,21 @@ def setup_project(
     date_str = stamp or date.today().isoformat()
     source_ref = f"<{REPO_NAME}>" if portable else src.as_posix()
     actions: list[Action] = []
+
+    has_handoff_mutation = handoff_dir is not None or clear_handoff_dir
+    effective_home: Path | None = None
+    validated_handoff: Path | None = None
+    if has_handoff_mutation:
+        effective_home = (home_dir if home_dir is not None else Path.home()).resolve()
+        if not effective_home.is_dir():
+            raise FileNotFoundError(f"Home directory does not exist: {effective_home}")
+        validated_handoff = _resolve_handoff_preflight(
+            src,
+            effective_home,
+            handoff_dir=handoff_dir,
+            clear_handoff_dir=clear_handoff_dir,
+            target_repo_root=dst,
+        )
 
     # --remove-human-sync is a pure skill uninstall: never create/append/update/inspect AGENTS.md.
     effective_skip_agents = skip_agents or remove_human_sync
@@ -1757,6 +2133,17 @@ def setup_project(
                     )
                 )
 
+    if has_handoff_mutation and effective_home is not None:
+        actions.extend(
+            _apply_handoff_config(
+                effective_home,
+                validated_handoff=validated_handoff,
+                set_handoff=handoff_dir is not None,
+                clear_handoff_dir=clear_handoff_dir,
+                dry_run=dry_run,
+            )
+        )
+
     return actions, git_probe
 
 
@@ -1847,6 +2234,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Remove ONLY the exact legacy mandatory popup rule line from a full fl-ai-universal AGENTS.md (project-local mode only)",
     )
     parser.add_argument("--skip-agents", action="store_true", help="Skip creating/appending AGENTS.md / global rules")
+    handoff_group = parser.add_mutually_exclusive_group()
+    handoff_group.add_argument(
+        "--handoff-dir",
+        default=None,
+        help="Opt-in: configure machine-local out-of-repo multi-agent handoff directory (path or 'default' for ~/.fl-ai-handoff); can run standalone, with --global, or with --target",
+    )
+    handoff_group.add_argument(
+        "--clear-handoff-dir",
+        action="store_true",
+        help="Clear machine-local handoff directory config and strip handoff note from managed global rules (never deletes your handoff files)",
+    )
     parser.add_argument(
         "--force",
         action="store_true",
@@ -1857,6 +2255,11 @@ def main(argv: list[str] | None = None) -> int:
 
     source_root = Path(__file__).resolve().parent.parent
     is_global_mode = bool(args.global_install or args.remove_global)
+    has_handoff_action = args.handoff_dir is not None or args.clear_handoff_dir
+
+    if args.remove_human_sync and has_handoff_action:
+        print("[ERROR] --remove-human-sync cannot be combined with --handoff-dir or --clear-handoff-dir.", file=sys.stderr)
+        return 2
 
     if is_global_mode:
         if args.target is not None:
@@ -1865,8 +2268,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.exclude_local_git or args.migrate_legacy:
             print("[ERROR] --exclude-local-git and --migrate-legacy are project-local options and cannot be used with --global/--remove-global.", file=sys.stderr)
             return 2
-        if args.remove_global and (args.with_human_sync or args.remove_human_sync or args.skip_agents or args.portable):
-            print("[ERROR] --remove-global cannot be combined with --with-human-sync, --remove-human-sync, --skip-agents, or --portable.", file=sys.stderr)
+        if args.remove_global and (args.with_human_sync or args.remove_human_sync or args.skip_agents or args.portable or has_handoff_action):
+            print("[ERROR] --remove-global cannot be combined with --with-human-sync, --remove-human-sync, --skip-agents, --portable, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
             return 2
 
         home_dir = Path(args.home) if args.home is not None else Path.home()
@@ -1895,6 +2298,8 @@ def main(argv: list[str] | None = None) -> int:
                     skip_agents=args.skip_agents,
                     force=args.force,
                     stamp=args.stamp,
+                    handoff_dir=args.handoff_dir,
+                    clear_handoff_dir=args.clear_handoff_dir,
                     actions_out=partial_actions,
                 )
         except (ValueError, FileNotFoundError, OSError) as exc:
@@ -1907,17 +2312,69 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
         for hint in format_global_hints(selected_specs, is_remove=args.remove_global, dry_run=args.dry_run, actions=actions):
             print(hint)
+        for hint in format_handoff_hints(
+            home_dir,
+            handoff_dir_arg=args.handoff_dir,
+            clear_handoff_dir=args.clear_handoff_dir,
+            is_remove_global=args.remove_global,
+            is_skill_uninstall=args.remove_human_sync,
+            dry_run=args.dry_run,
+            actions=actions,
+        ):
+            print(hint)
+        return 0
+
+    # Standalone handoff config mode (late opt-in, path update, or clear without re-running global/project wizard)
+    if not args.target and has_handoff_action:
+        if args.global_tools is not None:
+            print("[ERROR] --global-tools requires --global or --remove-global.", file=sys.stderr)
+            return 2
+        if args.exclude_local_git or args.migrate_legacy or args.with_human_sync or args.skip_agents or args.force:
+            print("[ERROR] Standalone --handoff-dir/--clear-handoff-dir only accepts --dry-run, --portable, --home, and --date.", file=sys.stderr)
+            return 2
+
+        home_dir = Path(args.home) if args.home is not None else Path.home()
+        prefix = "[DRY-RUN] " if args.dry_run else ""
+        try:
+            actions, _, synced_specs = configure_handoff_standalone(
+                source_root,
+                home_dir,
+                handoff_dir=args.handoff_dir,
+                clear_handoff_dir=args.clear_handoff_dir,
+                dry_run=args.dry_run,
+                portable=args.portable,
+                stamp=args.stamp,
+            )
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+
+        for act in actions:
+            print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
+        for hint in format_handoff_hints(
+            home_dir,
+            handoff_dir_arg=args.handoff_dir,
+            clear_handoff_dir=args.clear_handoff_dir,
+            dry_run=args.dry_run,
+            actions=actions,
+            synced_specs=synced_specs,
+        ):
+            print(hint)
         return 0
 
     # Project-local mode
-    if args.global_tools is not None or args.home is not None:
-        print("[ERROR] --global-tools and --home require --global or --remove-global.", file=sys.stderr)
+    if args.global_tools is not None:
+        print("[ERROR] --global-tools requires --global or --remove-global.", file=sys.stderr)
+        return 2
+    if args.home is not None and not has_handoff_action:
+        print("[ERROR] --home requires --global, --remove-global, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
         return 2
     if not args.target:
-        print("[ERROR] --target is required unless --global or --remove-global is specified.", file=sys.stderr)
+        print("[ERROR] --target is required unless --global, --remove-global, --handoff-dir, or --clear-handoff-dir is specified.", file=sys.stderr)
         return 2
 
     target_root = Path(args.target)
+    home_dir = Path(args.home) if args.home is not None else Path.home()
 
     try:
         actions, git_probe = setup_project(
@@ -1932,8 +2389,11 @@ def main(argv: list[str] | None = None) -> int:
             skip_agents=args.skip_agents,
             force=args.force,
             stamp=args.stamp,
+            handoff_dir=args.handoff_dir,
+            clear_handoff_dir=args.clear_handoff_dir,
+            home_dir=home_dir if has_handoff_action else None,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
@@ -1941,6 +2401,15 @@ def main(argv: list[str] | None = None) -> int:
     for act in actions:
         print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
     for hint in format_env_hints(target_root.resolve(), git_probe, args.exclude_local_git):
+        print(hint)
+    for hint in format_handoff_hints(
+        home_dir,
+        handoff_dir_arg=args.handoff_dir,
+        clear_handoff_dir=args.clear_handoff_dir,
+        is_skill_uninstall=args.remove_human_sync,
+        dry_run=args.dry_run,
+        actions=actions,
+    ):
         print(hint)
     return 0
 
