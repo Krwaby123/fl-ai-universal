@@ -202,46 +202,6 @@ class SetupProjectTest(unittest.TestCase):
             self.assertEqual(before_src, after_src)
             self.assertEqual(before_dst, after_dst)
 
-    def test_legacy_full_agents_mixed_eol_exact_migration_preserves_other_bytes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "legacy_full"
-            target.mkdir()
-            prefix_bytes = (
-                "# AGENTS.md（全领域通用极简模板）\r\n"
-                "\r\n"
-                "1. **Git 边界**：保留原样。\n"
-                "5. **省上下文看改动**：`safe_diff.py`。\r\n"
-            ).encode("utf-8")
-            legacy_line_bytes = (sp.LEGACY_POPUP_RULE_LINE + "\r\n").encode("utf-8")
-            suffix_bytes = (
-                "7. **本项目构建与测试命令**：`mvn test -Dcustom=1`\n"
-                "\r\n"
-                "<!-- fl-ai-universal:full | source: fl-ai-universal | date: 2026-12-09 -->\n"
-            ).encode("utf-8")
-            original_bytes = prefix_bytes + legacy_line_bytes + suffix_bytes
-            (target / "AGENTS.md").write_bytes(original_bytes)
-
-            # Default run reports MIGRATE-NEEDED without mutating a single byte.
-            acts_default, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-10")
-            self.assertEqual(["MIGRATE-NEEDED"], [a.op for a in acts_default])
-            self.assertEqual(original_bytes, (target / "AGENTS.md").read_bytes())
-
-            # --migrate-legacy removes ONLY the exact legacy line; every remaining byte stays identical!
-            acts_mig, _ = sp.setup_project(REPO_ROOT, target, migrate_legacy=True, stamp="2026-12-10")
-            self.assertEqual(["MIGRATE"], [a.op for a in acts_mig])
-            self.assertEqual(prefix_bytes + suffix_bytes, (target / "AGENTS.md").read_bytes())
-
-            # Customized line merely containing keyword is NOT deleted even with --migrate-legacy.
-            custom_bytes = (
-                "# AGENTS.md\r\n"
-                "6. **人脑防黑盒双路口**：我自己的定制流程\n"
-                "<!-- fl-ai-universal:full | source: fl-ai-universal | date: 2026-12-09 -->\n"
-            ).encode("utf-8")
-            (target / "AGENTS.md").write_bytes(custom_bytes)
-            acts_custom, _ = sp.setup_project(REPO_ROOT, target, migrate_legacy=True, stamp="2026-12-10")
-            self.assertEqual(["SKIP"], [a.op for a in acts_custom])
-            self.assertEqual(custom_bytes, (target / "AGENTS.md").read_bytes())
-
     def test_legacy_appended_block_mixed_eol_updates_in_place_preserving_outer_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "legacy_append"
@@ -380,6 +340,32 @@ class SetupProjectTest(unittest.TestCase):
                         removal, _ = sp.remove_global(REPO_ROOT, root, tools=["codex"])
                         self.assertIn(("SKIP", str(skill_path)), [(action.op, action.path) for action in removal])
                         self.assertEqual(custom_skill, skill_path.read_bytes())
+
+    def test_skill_status_detail_carries_machine_readable_kind_in_both_scopes(self) -> None:
+        legacy_lf = _synthetic_legacy_skill_lf()
+        variants = (
+            ("CURRENT", "LEGACY-FOUND", SKILL_SRC.read_bytes()),
+            ("PREVIOUS", "PREVIOUS-FOUND", PREVIOUS_SKILL_LF),
+            ("LEGACY", "LEGACY-FOUND", legacy_lf),
+            ("CUSTOM", "LEGACY-FOUND", b"# My Custom Skill\nDo my own thing.\n"),
+        )
+        codex_skill = Path(".codex") / "skills" / "human-sync-gate" / "SKILL.md"
+        project_skill = sp.SKILL_REL_DIR / "SKILL.md"
+        with mock.patch.object(sp, "KNOWN_LEGACY_SKILL_HASHES", sp.KNOWN_LEGACY_SKILL_HASHES | {sp._lf_sha256(legacy_lf)}):
+            for scope, rel_path in (("project", project_skill), ("global", codex_skill)):
+                for kind, label, payload in variants:
+                    with self.subTest(scope=scope, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp).resolve()
+                        skill_path = root / rel_path
+                        skill_path.parent.mkdir(parents=True)
+                        skill_path.write_bytes(payload)
+                        if scope == "project":
+                            scan, _ = sp.setup_project(REPO_ROOT, root, skip_agents=True, dry_run=True)
+                        else:
+                            scan, _ = sp.setup_global(REPO_ROOT, root, tools=["codex"], skip_agents=True, dry_run=True)
+                        self.assertEqual([label], [action.op for action in scan])
+                        self.assertTrue(scan[0].detail.startswith(f"kind={kind}; "), scan[0].detail)
+                        self.assertEqual(payload, skill_path.read_bytes())
 
     def test_worktree_parent_subdir_and_broken_repo_subdir_exclude_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -659,31 +645,6 @@ class SetupProjectTest(unittest.TestCase):
             self.assertEqual(["SKIP"], [a.op for a in real])
             self.assertEqual([], list(target.rglob("*")))
 
-        # Scenario D: --remove-human-sync + --migrate-legacy is explicitly rejected with zero writes.
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "conflict"
-            target.mkdir()
-            with self.assertRaises(ValueError):
-                sp.setup_project(REPO_ROOT, target, remove_human_sync=True, migrate_legacy=True)
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-B",
-                    "-X",
-                    "utf8",
-                    str(SCRIPTS_DIR / "setup_project.py"),
-                    "--target",
-                    str(target),
-                    "--remove-human-sync",
-                    "--migrate-legacy",
-                ],
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(2, proc.returncode, proc.stdout.decode("utf-8", "replace"))
-            self.assertIn(b"[ERROR]", proc.stderr)
-            self.assertEqual([], list(target.rglob("*")))
-
     def test_global_auto_detect_and_clean_uninstall_across_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
@@ -868,7 +829,6 @@ class SetupProjectTest(unittest.TestCase):
                 ["--global", "--target", str(proj), "--home", str(empty_home)],
                 ["--remove-global", "--target", str(proj), "--home", str(empty_home)],
                 ["--global", "--exclude-local-git", "--home", str(empty_home)],
-                ["--global", "--migrate-legacy", "--home", str(empty_home)],
                 ["--remove-global", "--with-human-sync", "--home", str(empty_home)],
                 ["--target", str(proj), "--global-tools", "codex"],
                 ["--global", "--global-tools", "unknown_ide", "--home", str(empty_home)],
@@ -1401,6 +1361,57 @@ class SetupProjectTest(unittest.TestCase):
                 )
                 self.assertEqual(2, proc.returncode, f"Expected exit 2 for {extra}, got {proc.returncode}: {proc.stdout}")
 
+
+
+class GeneratedRulesBudgetTest(unittest.TestCase):
+    """Byte budgets + key-content checks for every generated rules artifact (fixed inputs, LF, UTF-8).
+
+    Budgets only catch growth; the per-artifact content checks catch silently dropped guardrails.
+    Fixed paths keep results independent of the real install location.
+    """
+
+    SOURCE_REF = "/fixture/fl-ai-universal"
+    HANDOFF_DIR = "/fixture/ai-handoff"
+    STAMP = "2026-01-01"
+    # Post-slimming measurements: full 1855 / append 674 / global 1858 / global+handoff 2029 bytes (x1.1, ceil).
+    BUDGETS = {"full": 2041, "append": 742, "global": 2044, "global_handoff": 2232}
+
+    def _artifacts(self) -> dict[str, str]:
+        template = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        return {
+            "full": sp.build_full_agents_content(template, self.SOURCE_REF, self.STAMP),
+            "append": sp.build_append_agents_block(self.SOURCE_REF, self.STAMP),
+            "global": sp.build_global_managed_block(template, self.SOURCE_REF, self.STAMP),
+            "global_handoff": sp.build_global_managed_block(
+                template, self.SOURCE_REF, self.STAMP, handoff_dir=self.HANDOFF_DIR
+            ),
+        }
+
+    def _numbered(self, text: str) -> list[str]:
+        return [line.split(".", 1)[0] for line in text.splitlines() if line[:1].isdigit() and line[1:3] == ". "]
+
+    def test_generated_rules_stay_within_budget_and_keep_key_content(self) -> None:
+        for name, text in self._artifacts().items():
+            with self.subTest(artifact=name):
+                size = len(text.replace("\r\n", "\n").encode("utf-8"))
+                self.assertLessEqual(size, self.BUDGETS[name], f"{name} grew to {size} bytes")
+                self.assertIn(f"{self.SOURCE_REF}/scripts/safe_diff.py", text)
+                self.assertIn(f"{self.SOURCE_REF}/multi-agent.md", text)
+                if name == "append":
+                    self.assertEqual(["1", "2"], self._numbered(text))
+                    continue
+                self.assertEqual(["1", "2", "3", "4", "5", "6"], self._numbered(text))
+                for keyword in ("Git 边界", "git add .", "ai-scratch", "git status --short", "--stat"):
+                    self.assertIn(keyword, text)
+                if name.startswith("global"):
+                    self.assertIn("项目规则优先", text)
+                    self.assertNotIn("本项目构建与测试命令", text)
+                else:
+                    self.assertIn("本项目构建与测试命令", text)
+                if name == "global_handoff":
+                    self.assertIn(self.HANDOFF_DIR, text)
+                else:
+                    self.assertNotIn(self.HANDOFF_DIR, text)
 
 if __name__ == "__main__":
     unittest.main()

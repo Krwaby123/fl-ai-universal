@@ -8,9 +8,6 @@ Supports two explicit modes (never mixes them; default is project-local on deman
         - If already exists: NEVER overwrites user content; appends a clearly
           delimited dated block (divider + date + repo name + start/end markers),
           preserving exact LF/CRLF bytes outside the managed block.
-        - Legacy full AGENTS.md containing the old mandatory popup rule triggers
-          [MIGRATE-NEEDED]; --migrate-legacy removes ONLY the exact legacy rule
-          line while keeping every remaining byte (including mixed LF/CRLF) intact.
      2. human-sync-gate skill (strictly OPT-IN via --with-human-sync):
         - Default install does NOT install any skill.
         - Detects older official copies by LF-normalized SHA-256 and reports
@@ -87,14 +84,6 @@ MANAGED_BLOCK_RE = re.compile(
 )
 DATE_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
-# Exact legacy mandatory popup rule line from earlier fl-ai-universal AGENTS.md.
-LEGACY_POPUP_RULE_LINE = (
-    "6. **人脑防黑盒双路口（零额外复盘）**：非微小改动开工前，先用 ≤30 行纯人话给负责人拍板"
-    "「核心数据结构/状态流转/3 条底线」（零代码类名）并用选择题确认 1～2 个契约点；"
-    "任务收尾交测/封单前，严禁写长篇总结，直接弹出 1～2 道一键点选防盲区场景题（答错 2 句纠偏）并自动刷新项目速记卡。"
-)
-LEGACY_POPUP_KEYWORDS = ("人脑防黑盒双路口", "弹出 1～2 道")
-
 # Official LF-normalized SHA-256 of the legacy mandatory-popup SKILL.md.
 LEGACY_SKILL_LF_SHA256 = "1320f315ab7a27729cc304e61cfadf13f6223408586f3f1c624de0eec7b8fa9e"
 KNOWN_LEGACY_SKILL_HASHES = {LEGACY_SKILL_LF_SHA256}
@@ -120,7 +109,7 @@ ANTIGRAVITY_PLUGIN_VERSION = "1.0.0"
 
 @dataclass
 class Action:
-    op: str  # CREATE | APPEND | UPDATE | SKIP | REMOVE | MIGRATE-NEEDED | MIGRATE | LEGACY-FOUND | PREVIOUS-FOUND
+    op: str  # CREATE | APPEND | UPDATE | SKIP | REMOVE | LEGACY-FOUND | PREVIOUS-FOUND
     path: str
     detail: str
 
@@ -799,6 +788,7 @@ def _sync_skill_file(
                 Action(
                     "PREVIOUS-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     f"Previous official non-blocking {scope_label} human-sync-gate skill is installed; pass --with-human-sync to upgrade or --remove-human-sync to uninstall",
                 )
             )
@@ -807,6 +797,7 @@ def _sync_skill_file(
                 Action(
                     "LEGACY-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     f"Detected legacy official auto-popup {scope_label} human-sync-gate skill; pass --remove-human-sync to uninstall or --with-human-sync to upgrade to non-blocking version",
                 )
             )
@@ -815,6 +806,7 @@ def _sync_skill_file(
                 Action(
                     "LEGACY-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     f"{scope_label.capitalize()} human-sync-gate skill is already installed (non-blocking version); pass --remove-human-sync to uninstall if unwanted",
                 )
             )
@@ -823,6 +815,7 @@ def _sync_skill_file(
                 Action(
                     "LEGACY-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     f"Detected customized {scope_label} human-sync-gate skill (untouched; review manually or pass --with-human-sync/--remove-human-sync with --force)",
                 )
             )
@@ -1735,32 +1728,6 @@ def _normalize_ignoring_date(text: str) -> str:
     return DATE_STRIP_RE.sub("YYYY-MM-DD", text.replace("\r\n", "\n").strip())
 
 
-def _find_legacy_popup_lines(raw_text: str) -> tuple[list[int], list[int]]:
-    """Return (exact_match_line_numbers, keyword_only_line_numbers), 1-based."""
-    exact_lines: list[int] = []
-    keyword_lines: list[int] = []
-    for idx, line in enumerate(raw_text.splitlines(keepends=False), start=1):
-        if line == LEGACY_POPUP_RULE_LINE:
-            exact_lines.append(idx)
-        elif any(kw in line for kw in LEGACY_POPUP_KEYWORDS):
-            keyword_lines.append(idx)
-    return exact_lines, keyword_lines
-
-
-def _remove_exact_legacy_popup_lines(raw_text: str) -> tuple[str, int]:
-    """Remove ONLY lines matching exact LEGACY_POPUP_RULE_LINE while preserving all other bytes/EOLs."""
-    chunks = raw_text.splitlines(keepends=True)
-    kept: list[str] = []
-    removed = 0
-    for chunk in chunks:
-        stripped = chunk.rstrip("\r\n")
-        if stripped == LEGACY_POPUP_RULE_LINE:
-            removed += 1
-            continue
-        kept.append(chunk)
-    return "".join(kept), removed
-
-
 def _classify_existing_skill(skill_dst: Path, current_src_bytes: bytes) -> str:
     """Return 'CURRENT' | 'PREVIOUS' | 'LEGACY' | 'CUSTOM' based on LF-normalized SHA-256."""
     dst_hash = _lf_sha256(skill_dst.read_bytes())
@@ -1782,7 +1749,6 @@ def setup_project(
     exclude_local_git: bool = False,
     with_human_sync: bool = False,
     remove_human_sync: bool = False,
-    migrate_legacy: bool = False,
     skip_agents: bool = False,
     force: bool = False,
     stamp: str | None = None,
@@ -1793,8 +1759,6 @@ def setup_project(
 ) -> tuple[list[Action], GitProbeResult]:
     if with_human_sync and remove_human_sync:
         raise ValueError("--with-human-sync and --remove-human-sync are mutually exclusive.")
-    if remove_human_sync and migrate_legacy:
-        raise ValueError("--remove-human-sync and --migrate-legacy are mutually exclusive; run them separately.")
     if handoff_dir is not None and clear_handoff_dir:
         raise ValueError("--handoff-dir and --clear-handoff-dir are mutually exclusive.")
 
@@ -1848,7 +1812,7 @@ def setup_project(
     # Scope --force strictly to the explicitly selected operation so forcing a skill action
     # never overwrites a customized AGENTS.md (and vice versa).
     force_skill = force and (with_human_sync or remove_human_sync)
-    force_agents = force and not (with_human_sync or remove_human_sync) and not migrate_legacy and not effective_skip_agents
+    force_agents = force and not (with_human_sync or remove_human_sync) and not effective_skip_agents
 
     git_probe = probe if probe is not None else probe_git_repo(dst)
     is_repo_root = (
@@ -1859,7 +1823,7 @@ def setup_project(
 
     agents_existed_before = False if effective_skip_agents else agents_dst.is_file()
 
-    # 1. AGENTS.md (create if missing; append/update delimited block or migrate legacy popup rule safely)
+    # 1. AGENTS.md (create if missing; append/update delimited block; full copies skip unless --force)
     if not effective_skip_agents:
         agents_src = src / "AGENTS.md"
         if not agents_src.is_file():
@@ -1877,43 +1841,7 @@ def setup_project(
             # Read raw bytes / UTF-8 without newline translation so mixed LF/CRLF outside managed edits stay exact.
             existing = agents_dst.read_bytes().decode("utf-8")
             if FULL_MARKER_PREFIX in existing:
-                exact_lines, kw_lines = _find_legacy_popup_lines(existing)
-                if exact_lines or kw_lines:
-                    if migrate_legacy:
-                        if exact_lines:
-                            migrated, removed_cnt = _remove_exact_legacy_popup_lines(existing)
-                            if not dry_run:
-                                _atomic_write_bytes(agents_dst, migrated.encode("utf-8"))
-                            extra = (
-                                f" (keyword-only customized line(s) {kw_lines} kept untouched)"
-                                if kw_lines
-                                else ""
-                            )
-                            actions.append(
-                                Action(
-                                    "MIGRATE",
-                                    str(agents_dst),
-                                    f"Removed {removed_cnt} exact legacy popup rule line(s) {exact_lines}; preserved all other bytes{extra}",
-                                )
-                            )
-                        else:
-                            actions.append(
-                                Action(
-                                    "SKIP",
-                                    str(agents_dst),
-                                    f"Legacy popup keyword found on customized line(s) {kw_lines}; not auto-removed to protect user edits",
-                                )
-                            )
-                    else:
-                        all_hits = sorted(set(exact_lines + kw_lines))
-                        actions.append(
-                            Action(
-                                "MIGRATE-NEEDED",
-                                str(agents_dst),
-                                f"Detected legacy mandatory popup rule on line(s) {all_hits}; confirm and re-run with --migrate-legacy to remove exact legacy line without touching custom rules",
-                            )
-                        )
-                elif force_agents:
+                if force_agents:
                     new_content = build_full_agents_content(template_text, source_ref, date_str)
                     if _normalize_ignoring_date(existing) != _normalize_ignoring_date(new_content):
                         if not dry_run:
@@ -2052,6 +1980,7 @@ def setup_project(
                 Action(
                     "PREVIOUS-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     "Previous official non-blocking project-local human-sync-gate skill is installed; pass --with-human-sync to upgrade or --remove-human-sync to uninstall",
                 )
             )
@@ -2060,6 +1989,7 @@ def setup_project(
                 Action(
                     "LEGACY-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     "Detected legacy official auto-popup human-sync-gate skill; pass --remove-human-sync to uninstall or --with-human-sync to upgrade to non-blocking version",
                 )
             )
@@ -2068,6 +1998,7 @@ def setup_project(
                 Action(
                     "LEGACY-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     "Project-local human-sync-gate skill is already installed (non-blocking version); pass --remove-human-sync to uninstall if unwanted",
                 )
             )
@@ -2076,6 +2007,7 @@ def setup_project(
                 Action(
                     "LEGACY-FOUND",
                     str(skill_dst),
+                    f"kind={kind}; "
                     "Detected customized project-local human-sync-gate skill (untouched; review manually or pass --with-human-sync/--remove-human-sync with --force)",
                 )
             )
@@ -2226,12 +2158,7 @@ def main(argv: list[str] | None = None) -> int:
     skill_group.add_argument(
         "--remove-human-sync",
         action="store_true",
-        help="Remove ONLY the human-sync-gate skill; never creates/updates rules (mutually exclusive with --migrate-legacy)",
-    )
-    parser.add_argument(
-        "--migrate-legacy",
-        action="store_true",
-        help="Remove ONLY the exact legacy mandatory popup rule line from a full fl-ai-universal AGENTS.md (project-local mode only)",
+        help="Remove ONLY the human-sync-gate skill; never creates/updates rules",
     )
     parser.add_argument("--skip-agents", action="store_true", help="Skip creating/appending AGENTS.md / global rules")
     handoff_group = parser.add_mutually_exclusive_group()
@@ -2265,8 +2192,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.target is not None:
             print("[ERROR] --target cannot be combined with --global or --remove-global; run project and global operations separately.", file=sys.stderr)
             return 2
-        if args.exclude_local_git or args.migrate_legacy:
-            print("[ERROR] --exclude-local-git and --migrate-legacy are project-local options and cannot be used with --global/--remove-global.", file=sys.stderr)
+        if args.exclude_local_git:
+            print("[ERROR] --exclude-local-git is a project-local option and cannot be used with --global/--remove-global.", file=sys.stderr)
             return 2
         if args.remove_global and (args.with_human_sync or args.remove_human_sync or args.skip_agents or args.portable or has_handoff_action):
             print("[ERROR] --remove-global cannot be combined with --with-human-sync, --remove-human-sync, --skip-agents, --portable, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
@@ -2329,7 +2256,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.global_tools is not None:
             print("[ERROR] --global-tools requires --global or --remove-global.", file=sys.stderr)
             return 2
-        if args.exclude_local_git or args.migrate_legacy or args.with_human_sync or args.skip_agents or args.force:
+        if args.exclude_local_git or args.with_human_sync or args.skip_agents or args.force:
             print("[ERROR] Standalone --handoff-dir/--clear-handoff-dir only accepts --dry-run, --portable, --home, and --date.", file=sys.stderr)
             return 2
 
@@ -2385,7 +2312,6 @@ def main(argv: list[str] | None = None) -> int:
             exclude_local_git=args.exclude_local_git,
             with_human_sync=args.with_human_sync,
             remove_human_sync=args.remove_human_sync,
-            migrate_legacy=args.migrate_legacy,
             skip_agents=args.skip_agents,
             force=args.force,
             stamp=args.stamp,

@@ -24,10 +24,11 @@
 
 | 模块 | 作用 | 说明 |
 | :--- | :--- | :--- |
-| [AGENTS.md](AGENTS.md) | 6 条常驻行为底线（1.7 KB） | Git 边界、实跑举证、改动克制、不可逆先确认、预算看改动、按需读多模型规范 |
+| [AGENTS.md](AGENTS.md) | 6 条常驻行为底线（1.8 KB） | Git 边界、实跑举证、改动克制、不可逆先确认、预算看改动、按需读多模型规范 |
 | [multi-agent.md](multi-agent.md) | 评审 4 原则 + 可选接力流程 | 上半部分 4 条原则可直接用于跨模型或单工具子代理复审；下半部分按需取用 |
 | [scripts/safe_diff.py](scripts/safe_diff.py) | 跨目录只读 12 KB 看改动守卫 | 零依赖纯标准库，不碰 Git 暂存区，支持 `--stat` 与大文件分段钻取 |
 | [scripts/handoff.py](scripts/handoff.py) | 可选跨模型仓外交接助手 | 零依赖纯标准库，物理锁死绝不读交接目录上层（如 `D:\` / `~`），支持按仓匹配最新任务与顺延递增编号 |
+| [scripts/scratch_clean.py](scripts/scratch_clean.py) | AI 临时目录过期清扫守卫 | 零依赖纯标准库，只枚举、只清理 `<TEMP>/ai-scratch`，默认只读 12 KB 报告；`--apply` 仅删其中过期顶层条目，须负责人触发，或 AI 列出候选与大小后获确认 |
 | [scripts/guard_diff_hook.py](scripts/guard_diff_hook.py) | 可选裸 `git diff` 硬拦截 Hook | 单文件跨多客户端协议（Antigravity / Claude Code / Codex / Gemini CLI / CLI），需手动注册与解绑 |
 | [scripts/setup_project.py](scripts/setup_project.py) | 项目级安全追加 & 全局装卸脚本 | 只追加不覆盖，支持 `--dry-run`、可选 `--handoff-dir` 本机交接配置与 `--remove-global` 一键卸载 |
 | [skills/human-sync-gate/SKILL.md](skills/human-sync-gate/SKILL.md) | 可选防黑盒复习小助手 | 默认不装、永不自动弹窗；大改动前给 1 屏人话契约卡，仅主动点名时出 2 道选择题 |
@@ -78,12 +79,14 @@ fl-ai-universal/
 │       └── SKILL.md                   # 可选防黑盒小助手（默认不装）
 └── scripts/
     ├── README.md                      # 脚本参数速查、已知边界与 Hook 接入/卸载
-    ├── setup_project.py               # 项目级接入、旧版迁移与全局装卸脚本
+    ├── setup_project.py               # 项目级接入与全局装卸脚本
     ├── test_setup_project.py          # setup_project.py 单元测试
     ├── safe_diff.py                   # 跨 Git / 非 Git 目录 12 KB 只读预算守卫
     ├── test_safe_diff.py              # safe_diff.py 单元测试
     ├── handoff.py                     # 跨模型仓外文件交接守卫（防越界 + 顺延递增编号）
     ├── test_handoff.py                # handoff.py 单元测试
+    ├── scratch_clean.py               # AI 临时目录 ai-scratch 过期清扫守卫（默认只读）
+    ├── test_scratch_clean.py          # scratch_clean.py 单元测试
     ├── guard_diff_hook.py             # 可选跨客户端裸 git diff 拦截 Hook
     └── test_guard_diff_hook.py        # guard_diff_hook.py 单元测试
 ```

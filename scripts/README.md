@@ -7,20 +7,19 @@
 ## 一、`setup_project.py` — 项目级接入与可选全局装卸
 
 核心行为与边界：
-- **项目级默认安全追加与原地刷新**：无 `AGENTS.md` 时复制并填入本机仓路径（`--portable` 保留占位符）；已有 `AGENTS.md` 时绝不覆盖——无托管块则在末尾追加托管注释块，已有托管块则原地刷新，区块外字节（含混合 LF/CRLF）保持不变。
+- **项目级默认安全追加与原地刷新**：无 `AGENTS.md` 时复制并填入本机仓路径（`--portable` 保留占位符）；已有 `AGENTS.md` 时绝不覆盖——无托管块则在末尾追加托管注释块，已有托管块则原地刷新，区块外字节（含混合 LF/CRLF）保持不变；已是完整副本时默认跳过，单独 `--force` 才整份刷新（会覆盖其中自定义的构建命令，不是定点修改）。
 - **防误用与零副作用**：禁止将 `fl-ai-universal` 自身目录作为 `--target`；`--dry-run` 严格零落盘（含零 `__pycache__`）；拒绝经符号链接/Windows junction 越界；绝不擅自 `git init`。
-- **可选小助手（默认不装）**：显式传 `--with-human-sync` 安装或升级，`--remove-human-sync` 仅卸载小助手不动规则文件；自定义修改过的小助手默认受保护（需 `--force`）。项目级 `--remove-human-sync` 与 `--with-human-sync`、`--migrate-legacy` 互斥（`--migrate-legacy` 与 `--with-human-sync` 可合用）。
+- **可选小助手（默认不装）**：显式传 `--with-human-sync` 安装或升级，`--remove-human-sync` 仅卸载小助手不动规则文件；自定义修改过的小助手默认受保护（需 `--force`）。`--with-human-sync` 与 `--remove-human-sync` 互斥。默认运行会以 `[PREVIOUS-FOUND]` / `[LEGACY-FOUND]` 报告已装小助手，描述开头带机器可读的 `kind=CURRENT|PREVIOUS|LEGACY|CUSTOM; `。
 - **全局装卸与卸载范围**：`--global` 仅向本机已安装的客户端（Antigravity 独立插件 / Codex / Claude Code / Gemini CLI）写入托管规则，可用 `--global-tools antigravity,codex` 限定；`--remove-global` 一次性卸载全部托管全局规则、插件、官方小助手与本机交接路径配置（绝不删用户历史交接文档），但**不会动手工注册的 `guard_diff_hook.py` Hook**。
 - **可选本机交接目录（默认不配，随时可补配）**：`--handoff-dir <目录或default>` 将交接根目录写入本机 `~/.config/fl-ai-universal/handoff.json`（`default` 等价于 `~/.fl-ai-handoff`）并安全自动建目录；项目级 `--target` 永不把个人路径写进项目 `AGENTS.md`；独立执行 `--handoff-dir` 或 `--clear-handoff-dir` 会自动同步刷新本机已装全局规则，绝不新装未启用工具，也绝不删历史交接文件。
 - **版本库本机排除**：`--exclude-local-git` 仅写当前仓库的 `info/exclude`（含 linked worktree），绝不改 `.gitignore`；父仓子目录与坏 `.git` 自动跳过。
 
 ```bash
-# 项目级：预览 / 接入 / 装卸小助手 / 清理旧版弹窗条款 / 写本机排除
+# 项目级：预览 / 接入 / 装卸小助手 / 写本机排除
 python -X utf8 scripts/setup_project.py --target /path/to/project --dry-run
 python -X utf8 scripts/setup_project.py --target /path/to/project
 python -X utf8 scripts/setup_project.py --target /path/to/project --with-human-sync --exclude-local-git
 python -X utf8 scripts/setup_project.py --target /path/to/project --remove-human-sync
-python -X utf8 scripts/setup_project.py --target /path/to/project --migrate-legacy
 
 # 全局级：预览 / 安装（可选附带交接目录）/ 装卸小助手 / 一键卸载托管全局项
 python -X utf8 scripts/setup_project.py --global --dry-run
@@ -94,7 +93,48 @@ python -X utf8 scripts/handoff.py next --repo . --stage review --model claude --
 
 ---
 
-## 四、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
+## 四、`scratch_clean.py` — AI 临时目录过期清扫守卫
+
+定位：配合 [AGENTS.md](../AGENTS.md) 第 3 条做**增量预防**，只枚举、只清理 `<TEMP>/ai-scratch`；`%TEMP%` 根目录与各 AI 工具目录的存量回收交给系统「存储感知」与厂商保留设置（见 [AI_SETUP.md](../AI_SETUP.md) 第四节）。
+
+核心行为与已知边界：
+- **默认严格只读 + 12 KB 硬封顶**：首行恒为 `[scratch_clean] Mode=DRY-RUN|APPLY Scratch=PRESENT|ABSENT Scan=COMPLETE|PARTIAL TTL=<N>d Budget=<bytes>`；默认不创建 `ai-scratch`、锁文件或配置目录（省略 `--temp-root` 时 Python 首次确定系统临时目录可能试写后删除）。报告只有一段：`<TEMP>/ai-scratch` 顶层条目（状态 `EXPIRED` / `ACTIVE` / `SKIP-REPARSE` / `SKIP-OFFLINE` / `SKIP-SCAN-CAP` / `SKIP-UNREADABLE`）。
+- **读取范围**：只枚举 `<TEMP>/ai-scratch` 子树，不枚举其上级目录、`<TEMP>` 根或任何工具目录（根路径校验只查上级目录元数据）；另外只读取可选配置 `~/.config/fl-ai-universal/scratch_clean.json`，从不读取条目内容。
+- **`--apply` 只删 `ai-scratch` 下过期顶层条目**：有效年龄取全部后代 `max(mtime, birthtime, ctime)`（不用 atime），默认 TTL `3` 天（`--older-than-days` 覆盖，须 `>= 1`）；删除前重新 `lstat` + 递归复核（TOCTOU），`O_EXCL` 单实例锁 `.scratch_clean.lock`（遇锁拒删、退出码 `1`，不自动抢锁）；自写自底向上删除（不用 `shutil.rmtree`），只读文件清只读位后重试一次，被占用/出错条目跳过不中断，末尾输出 `[APPLY-SUMMARY]`。绝不删除 `ai-scratch` 根本身或其外的任何路径。
+- **运行与 `--apply` 确认规则**：默认只读报告可由负责人或 AI 运行；`--apply` 会删其他会话留下的过期条目，只能由负责人触发，或由 AI 先列出候选条目与大小、按第 4 条获负责人确认后执行；报告超出输出上限被截断时须说明，展示范围不等于删除范围。
+- **根目录校验**：拒绝盘符/UNC 根、用户主目录本身、`fl-ai-universal` 仓内或其祖先、离根不足两级、末段不是 `ai-scratch`、`ai-scratch` 本身为符号链接/junction；Windows 下 `--temp-root` 本身不得是重解析点；POSIX 下容忍系统级符号链接祖先（如 macOS `/tmp -> /private/tmp`），但拒绝位于 `~` 内的符号链接。
+- **扫描上限（fail-safe）**：单个顶层目录 `200,000` 项 / 深度 `32` / `15s`，触顶标 `SKIP-SCAN-CAP`、读不了标 `SKIP-UNREADABLE`，一律按 `ACTIVE` 处理不删，并提示手动检查。只有触顶会让首行标 `Scan=PARTIAL`；单项不可读或整个 `ai-scratch` 列举失败时首行仍可能是 `Scan=COMPLETE`，须同时看正文的 `SKIP-UNREADABLE` / `[AI-SCRATCH=UNREADABLE]`。
+- **链接与云占位**：符号链接 / junction / 重解析点永不跟随；顶层链接标 `SKIP-REPARSE` 不删，嵌套链接只删链接本身不碰目标；离线云占位文件不水合、不删除。
+- **隐私脱敏**：路径一律占位为 `<TEMP>/...`、`~/...`，不输出真实用户名或盘符前缀（锁冲突提示同样脱敏）；文件名仅凭 basename 判定敏感（`.env*`、`*.pem/.pfx/.p12/.key`、`id_rsa*`/`id_ed25519*`、含 `token/secret/credential/cookie/password/auth`），`ai-scratch` 顶层显示为 `<sensitive-name #N>`；从不读取文件内容、不写日志。
+- **已知边界（Phase 2 再议）**：不做删除前原子改名 `.trash-*`，也不自动判定陈旧锁的 PID；遇残留锁请确认无其他运行后手动删除。
+
+```bash
+# 只读报告（默认）
+python -X utf8 scripts/scratch_clean.py
+python -X utf8 scripts/scratch_clean.py --older-than-days 7 --max-bytes 8192
+
+# 负责人确认后执行过期清扫（仅 <TEMP>/ai-scratch 顶层过期条目）
+python -X utf8 scripts/scratch_clean.py --apply
+
+# 测试或排障时指定隔离目录
+python -X utf8 scripts/scratch_clean.py --temp-root /path/to/fake-temp --home /path/to/fake-home
+```
+
+可选只读配置（免配即用，缺失不告警、不创建；放 `~/.config/fl-ai-universal/scratch_clean.json`）：
+
+```json
+{
+  "default_ttl_days": 3
+}
+```
+
+- `default_ttl_days`：整数且 `>= 1`，命令行 `--older-than-days` 优先。
+- 旧版配置键 `extra_report_dirs` 已移除：仍写着时按未知键输出 `[CONFIG-WARN]` 后忽略（不校验其值、不读取其目录），手动删掉即可。
+- JSON 格式错误或已知键类型非法：输出 `[CONFIG-ERROR]`，退出码 `2`，不执行任何删除；未知键仅输出一行 `[CONFIG-WARN]` 并忽略，绝不因此获得删除权。
+
+---
+
+## 五、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
 
 定位：轻量级习惯纠偏器（单文件纯标准库、≤250 行、不执行待检命令、不调用 Git、不改任何用户配置），**不是安全沙箱**。
 
@@ -225,7 +265,7 @@ python -B -X utf8 "<REPO>/scripts/guard_diff_hook.py" --check "<待执行的命�
 
 ---
 
-## 五、运行全量单元测试
+## 六、运行全量单元测试
 
 ```bash
 python -X utf8 -m unittest discover -s scripts -p "test_*.py" -v
