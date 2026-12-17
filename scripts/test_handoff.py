@@ -368,6 +368,170 @@ class HandoffTest(unittest.TestCase):
                     p_sub = _run_handoff("next", "--dir", str(evil_root_link / "child"), "--home", str(fake_home), "--task", "t", "--stage", "plan", "--model", "gemini")
                     self.assertEqual(2, p_sub.returncode)
 
+    def test_write_stdin_size_warn_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            repo_a = base / "repo-a"
+            repo_a.mkdir()
+            handoff_dir = base / "ai-handoff"
+
+            # Exactly 8192 bytes: no warning
+            exact_payload = "x" * ho.SIZE_WARN_BYTES
+            p_exact = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_a),
+                "--task", "size-check",
+                "--stage", "impl",
+                "--model", "gemini",
+                "--date", "2026-12-17",
+                "--write-stdin",
+                stdin_text=exact_payload,
+            )
+            self.assertEqual(0, p_exact.returncode, p_exact.stderr)
+            self.assertNotIn("[SIZE-WARN]", p_exact.stderr)
+            self.assertNotIn("[SIZE-WARN]", p_exact.stdout)
+            written_exact = handoff_dir / "2026-12-17-size-check" / "01-impl-gemini.md"
+            self.assertEqual(ho.SIZE_WARN_BYTES, len(written_exact.read_bytes()))
+
+            # 8193 bytes (multi-byte UTF-8 > 8192 B): non-blocking stderr warning, file still written intact
+            over_payload = "中" * (ho.SIZE_WARN_BYTES // 3 + 1)
+            self.assertGreater(len(over_payload.encode("utf-8")), ho.SIZE_WARN_BYTES)
+            p_over = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_a),
+                "--stage", "fix",
+                "--model", "gemini",
+                "--date", "2026-12-17",
+                "--write-stdin",
+                stdin_text=over_payload,
+            )
+            self.assertEqual(0, p_over.returncode)
+            self.assertIn("[SIZE-WARN]", p_over.stderr)
+            self.assertIn(f">{ho.SIZE_WARN_BYTES} B", p_over.stderr)
+            self.assertNotIn("[SIZE-WARN]", p_over.stdout)
+            written_over = handoff_dir / "2026-12-17-size-check" / "02-fix-gemini.md"
+            self.assertEqual(over_payload, written_over.read_text(encoding="utf-8"))
+
+            # --dry-run --write-stdin > 8192 B also warns on stderr without creating files
+            dry_root = base / "dry-handoff"
+            p_dry = _run_handoff(
+                "next",
+                "--dir", str(dry_root),
+                "--home", str(fake_home),
+                "--repo", str(repo_a),
+                "--task", "dry-big",
+                "--stage", "impl",
+                "--model", "gemini",
+                "--dry-run",
+                "--write-stdin",
+                stdin_text="y" * (ho.SIZE_WARN_BYTES + 1),
+            )
+            self.assertEqual(0, p_dry.returncode)
+            self.assertIn("[SIZE-WARN]", p_dry.stderr)
+            self.assertFalse(dry_root.exists())
+
+    def test_relay_cmd_prompts_are_scoped_by_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            repo_spaced = base / "my repo"
+            repo_spaced.mkdir()
+            handoff_dir = base / "ai-handoff"
+
+            # impl -> S4b scoped review with safe_diff.py and quoted spaced repo path
+            p_impl = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_spaced),
+                "--task", "relay-prompts",
+                "--stage", "impl",
+                "--model", "gemini",
+                "--date", "2026-12-17",
+                "--write-stdin",
+                stdin_text="# Impl\n",
+            )
+            self.assertEqual(0, p_impl.returncode, p_impl.stderr)
+            self.assertIn("02-codereview-<你的模型名>.md", p_impl.stdout)
+            self.assertIn("safe_diff.py", p_impl.stdout)
+            self.assertIn(f'--repo "{repo_spaced.resolve().as_posix()}"', p_impl.stdout)
+            self.assertIn("不扫全仓", p_impl.stdout)
+            self.assertIn("主动追查 1 处", p_impl.stdout)
+            self.assertIn("原话或出处", p_impl.stdout)
+            self.assertIn("解除条件", p_impl.stdout)
+            self.assertIn("补一引三", p_impl.stdout)
+            self.assertIn("本轮未验项", p_impl.stdout)
+            self.assertNotIn("可对照前序", p_impl.stdout)
+            self.assertNotIn("结合", p_impl.stdout)
+
+            # fix -> also carries original-requirement anchor prompt for cross-window delta relays
+            p_fix = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_spaced),
+                "--stage", "fix",
+                "--model", "gemini",
+                "--dry-run",
+            )
+            self.assertEqual(0, p_fix.returncode, p_fix.stderr)
+            self.assertIn("03-codereview-<你的模型名>.md", p_fix.stdout)
+            self.assertIn("原话或出处", p_fix.stdout)
+            self.assertIn("补一引三", p_fix.stdout)
+
+            # gate -> focused pre-implementation gate review
+            p_gate = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_spaced),
+                "--stage", "gate",
+                "--model", "gemini",
+                "--dry-run",
+            )
+            self.assertEqual(0, p_gate.returncode, p_gate.stderr)
+            self.assertIn("03-review-<你的模型名>.md", p_gate.stdout)
+            self.assertIn("前置门禁", p_gate.stdout)
+            self.assertIn("不扫全仓", p_gate.stdout)
+            self.assertIn("解除条件", p_gate.stdout)
+
+            # discuss -> open discussion without full-repo reread
+            p_disc = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_spaced),
+                "--stage", "discuss",
+                "--model", "gemini",
+                "--dry-run",
+            )
+            self.assertEqual(0, p_disc.returncode, p_disc.stderr)
+            self.assertIn("03-discuss-<你的模型名>.md", p_disc.stdout)
+            self.assertIn("无需通读全仓", p_disc.stdout)
+            self.assertIn("1 句当前有效结论 + 本次变化", p_disc.stdout)
+
+            # codereview -> return to author focused on unresolved blockers + delta
+            p_ret = _run_handoff(
+                "next",
+                "--dir", str(handoff_dir),
+                "--home", str(fake_home),
+                "--repo", str(repo_spaced),
+                "--stage", "codereview",
+                "--model", "gpt",
+                "--dry-run",
+            )
+            self.assertEqual(0, p_ret.returncode, p_ret.stderr)
+            self.assertIn("未解除的 🔴 阻断项", p_ret.stdout)
+            self.assertIn("1 句当前有效结论 + 本次变化", p_ret.stdout)
+            self.assertNotIn("结合", p_ret.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

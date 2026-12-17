@@ -58,6 +58,7 @@ HANDOFF_CONFIG_REL_PATH = Path(".config") / REPO_NAME / "handoff.json"
 HANDOFF_ENV_VAR = "FL_AI_HANDOFF_DIR"
 TASK_META_FILENAME = ".handoff-meta.json"
 DEFAULT_MAX_OUTPUT_BYTES = 12288
+SIZE_WARN_BYTES = 8192
 MAX_META_BYTES = 65536
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -651,27 +652,53 @@ def _build_relay_cmd(
     repo_root: Path | None = None,
     prev_file_name: str | None = None,
 ) -> str:
+    del prev_file_name  # Retained for signature compatibility; do not nudge full reread of prior docs.
     multi_agent_ref = _format_cmd_path((tool_repo_root / "multi-agent.md").as_posix())
+    safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
     file_ref = target_file.as_posix()
     root_ref = handoff_root.as_posix()
     repo_ref = repo_root.as_posix() if repo_root is not None else "<目标仓库路径>"
-    prev_hint = f"（可对照前序 {prev_file_name}）" if prev_file_name else " "
-    if stage in ("plan", "impl", "fix", "s3"):
-        next_stage = "codereview" if stage in ("impl", "fix") else "review"
-        phase_label = "S4b 代码复审" if stage in ("impl", "fix") else "S2 方案复核"
-        next_name = f"{next_seq_after:02d}-{next_stage}-<你的模型名>.md"
+    repo_cmd_ref = _format_cmd_path(repo_root.as_posix()) if repo_root is not None else "<目标仓库路径>"
+
+    if stage in ("impl", "fix"):
+        next_name = f"{next_seq_after:02d}-codereview-<你的模型名>.md"
         next_full = (target_file.parent / next_name).as_posix()
         return (
-            f"请读取 {file_ref}{prev_hint}并结合 {repo_ref} 源码做 {phase_label}，"
+            f"请读取 {file_ref}，对照原需求（<若汇报顶部未写，补 1 句原话或出处；已写可删>）与 {repo_ref} 实际改动"
+            f"（先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd_ref}）做 S4b 独立复审，"
+            f"把复审意见新建写入 {next_full}。\n\n"
+            "要求：\n"
+            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审不写码。\n"
+            "2. 不扫全仓：汇报焦点作提示，独立核查最可能漏掉的结果并主动追查 1 处最可能推翻结论的未改调用点/反例，查清即止；"
+            f"首行三态表态（✅ / 🟡 / 🔴），🔴 须写清触发条件、违背约定、证据与解除条件且非低概率/易补一引三边角，末尾附一行「本轮未验项」（遵循 {multi_agent_ref}）。\n"
+            "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
+        )
+    if stage == "discuss":
+        next_name = f"{next_seq_after:02d}-discuss-<你的模型名>.md"
+        next_full = (target_file.parent / next_name).as_posix()
+        return (
+            f"请读取 {file_ref}，围绕其中议题与分歧参与研讨（仅质疑具体事实时按需抽查 {repo_ref} 相关片段，无需通读全仓），"
+            f"把独立意见新建写入 {next_full}。\n\n"
+            "要求：\n"
+            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只研讨，不写码。\n"
+            f"2. 优先挑战关键假设与分歧点，续轮写明「1 句当前有效结论 + 本次变化」，避免整份重印（遵循 {multi_agent_ref}）。\n"
+            "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
+        )
+    if stage in ("plan", "s3", "gate"):
+        next_name = f"{next_seq_after:02d}-review-<你的模型名>.md"
+        next_full = (target_file.parent / next_name).as_posix()
+        return (
+            f"请读取 {file_ref}，仅围绕其中触发前置门禁的假设/焦点按需核查 {repo_ref} 相关调用点（不扫全仓、不审微观行号细节），"
             f"把复核意见新建写入 {next_full}。\n\n"
             "要求：\n"
-            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审核，不写代码。\n"
-            "2. 首行按三态表态：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行，逐项核查本轮重点（遵循 "
-            f"{multi_agent_ref}）。\n"
-            "3. 请尊重文档顶部【负责人已拍板决策与豁免项】（<填 1 句摘要；无则填“无”>）。"
+            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审核，不写码。\n"
+            "2. 首行三态表态（✅ / 🟡 / 🔴），🔴 须写清触发条件、违背约定、证据与解除条件；"
+            f"低概率/易补一引三或微观细节降级为不阻断备注，末尾附一行「本轮未验项」（遵循 {multi_agent_ref}）。\n"
+            "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
         )
     return (
-        f"请读取 {file_ref} 并结合 {repo_ref} 源码，按 {multi_agent_ref} 核查源码后处理"
+        f"请读取 {file_ref}，按 {multi_agent_ref} 仅围绕其中未解除的 🔴 阻断项或待决分歧，"
+        f"按需核查 {repo_ref} 相关片段后处理；续轮写明「1 句当前有效结论 + 本次变化」"
         f"（不改前序交接文件，严禁读取/列举 {root_ref} 上层目录）。"
     )
 
@@ -992,6 +1019,13 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         "[RELAY-CMD]",
         relay_cmd,
     ]
+    if stdin_bytes is not None and len(stdin_bytes) > SIZE_WARN_BYTES:
+        print(
+            f"[SIZE-WARN] Handoff payload is {len(stdin_bytes)} bytes "
+            f"(>{SIZE_WARN_BYTES} B; default read budget is {DEFAULT_MAX_OUTPUT_BYTES} B). "
+            "Consider trimming to concise current conclusion + delta.",
+            file=sys.stderr,
+        )
     _emit_capped("\n".join(lines) + "\n", args.max_bytes)
     return 0
 
@@ -1024,7 +1058,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_next = sub.add_parser("next", help="Allocate next sequential append-only handoff filename (auto-creates root/task dir unless --dry-run)")
     add_common(p_next)
-    p_next.add_argument("--stage", required=True, help="Stage label: plan, review, s3, impl, codereview, fix, etc.")
+    p_next.add_argument("--stage", required=True, help="Stage label: impl, codereview, fix, gate, discuss, plan, review, etc.")
     p_next.add_argument("--model", required=True, help="Model slug: gemini, claude, gpt, codex, deepseek, etc.")
     p_next.add_argument("--task", default=None, help="Task slug or existing YYYY-MM-DD-<slug> folder name")
     p_next.add_argument("--new-task", action="store_true", help="Force creating a brand-new task folder")
