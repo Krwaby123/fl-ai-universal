@@ -213,7 +213,7 @@ class HandoffTest(unittest.TestCase):
             self.assertIn("Initial draft.", p_latest.stdout)
             self.assertNotIn("PARENT_DRIVE_PRIVATE", p_latest.stdout)
 
-            # Simulate 3-round review + S4a impl + S4b/S4c fix loop up to sequence 10 (omitting --task, reusing --repo)
+            # Simulate 3-round review + impl + review/fix loop up to sequence 10 (omitting --task, reusing --repo)
             stages = [
                 ("review", "claude"),
                 ("plan", "gemini"),
@@ -517,7 +517,7 @@ class HandoffTest(unittest.TestCase):
             repo_spaced.mkdir()
             handoff_dir = base / "ai-handoff"
 
-            # impl -> S4b scoped review with safe_diff.py and quoted spaced repo path
+            # impl -> scoped review with safe_diff.py and quoted spaced repo path
             p_impl = _run_handoff(
                 "next",
                 "--dir", str(handoff_dir),

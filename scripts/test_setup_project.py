@@ -157,7 +157,8 @@ class SetupProjectTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src_copy = Path(tmp) / "src_repo"
             shutil.copytree(REPO_ROOT / "scripts", src_copy / "scripts", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            shutil.copy2(REPO_ROOT / "AGENTS.md", src_copy / "AGENTS.md")
+            (src_copy / "templates").mkdir()
+            shutil.copy2(REPO_ROOT / sp.TEMPLATE_REL_PATH, src_copy / sp.TEMPLATE_REL_PATH)
             target = Path(tmp) / "target_proj"
             target.mkdir()
 
@@ -321,7 +322,7 @@ class SetupProjectTest(unittest.TestCase):
         self.assertIn(f'"{spaced}/scripts/safe_diff.py"', block)
         self.assertIn(f'"{spaced}/multi-agent.md"', block)
 
-        full = sp.build_full_agents_content((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8"), spaced, "2026-12-10")
+        full = sp.build_full_agents_content((REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8"), spaced, "2026-12-10")
         self.assertIn(f'"{spaced}/scripts/safe_diff.py"', full)
         self.assertIn(f'"{spaced}/multi-agent.md"', full)
 
@@ -1047,6 +1048,38 @@ class SetupProjectTest(unittest.TestCase):
             self.assertTrue(default_note.is_file())
             self.assertFalse(retired_skills[0].exists())
 
+    def test_project_mode_reports_global_overlap_only_when_global_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            proj = base / "my-proj"
+            proj.mkdir()
+            cmd = [
+                sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                "--target", str(proj), "--home", str(fake_home), "--dry-run",
+            ]
+            run = dict(text=True, encoding="utf-8", errors="replace", capture_output=True, check=False)
+
+            p_before = subprocess.run(cmd, **run)
+            self.assertEqual(0, p_before.returncode, p_before.stderr)
+            self.assertNotIn("[GLOBAL-OVERLAP]", p_before.stdout)
+
+            p_global = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--global", "--global-tools", "claude", "--home", str(fake_home),
+                ],
+                **run,
+            )
+            self.assertEqual(0, p_global.returncode, p_global.stderr)
+
+            p_after = subprocess.run(cmd, **run)
+            self.assertEqual(0, p_after.returncode, p_after.stderr)
+            self.assertIn("[GLOBAL-OVERLAP]", p_after.stdout)
+            self.assertIn("Claude Code", p_after.stdout)
+            self.assertFalse((proj / "AGENTS.md").exists(), "--dry-run must stay zero-write")
+
     def test_handoff_dir_project_mode_isolation_and_bad_cli_combinations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1080,7 +1113,6 @@ class SetupProjectTest(unittest.TestCase):
                 ["--global", "--remove-human-sync", "--handoff-dir", str(ext_handoff), "--home", str(fake_home)],
                 ["--handoff-dir", str(ext_handoff), "--clear-handoff-dir", "--home", str(fake_home)],
                 ["--handoff-dir", str(ext_handoff), "--global-tools", "codex", "--home", str(fake_home)],
-                ["--target", str(proj), "--home", str(fake_home)],
             ]
             for extra in bad_cmds:
                 proc = subprocess.run(
@@ -1105,7 +1137,7 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
     BUDGETS = {"full": 2041, "append": 742, "global": 2044, "global_handoff": 2232}
 
     def _artifacts(self) -> dict[str, str]:
-        template = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
         return {
             "full": sp.build_full_agents_content(template, self.SOURCE_REF, self.STAMP),
             "append": sp.build_append_agents_block(self.SOURCE_REF, self.STAMP),

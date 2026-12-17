@@ -706,7 +706,7 @@ def _build_relay_cmd(
         next_full = (target_file.parent / next_name).as_posix()
         return (
             f"请读取 {file_ref}，对照原需求（<若汇报顶部未写，补 1 句原话或出处；已写可删>）与 {repo_ref} 实际改动"
-            f"（先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd_ref}）做 S4b 独立复审，"
+            f"（先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd_ref}）做独立复审，"
             f"把复审意见新建写入 {next_full}。\n\n"
             "要求：\n"
             f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审不写码。\n"

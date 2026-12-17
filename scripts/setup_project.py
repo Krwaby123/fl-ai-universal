@@ -68,6 +68,7 @@ MANAGED_BLOCK_RE = re.compile(
     re.DOTALL | re.MULTILINE,
 )
 DATE_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+TEMPLATE_REL_PATH = Path("templates") / "AGENTS.md"
 
 # Retired human-sync-gate skill (folded into AGENTS.md): LF-normalized SHA-256 of every official
 # release, frozen so upgrades and uninstalls can still clean up official copies without the source file.
@@ -300,8 +301,8 @@ def build_global_rules_body(
         if handoff_dir and raw_line.startswith("5. "):
             handoff_dir_ref = _format_cmd_path(handoff_dir)
             suffix = (
-                f"；本机仓外交接目录：`{handoff_dir_ref}`"
-                f"（仅明确交接/评审时通过 `python -X utf8 {handoff_script_ref}` 读写，日常不碰）。"
+                f"；本机仓外交接目录 `{handoff_dir_ref}`，"
+                f"仅明确交接或评审时用 `python -X utf8 {handoff_script_ref}` 读写，日常不碰。"
             )
             line = (line[:-1] + suffix) if line.endswith("。") else (line + suffix)
         lines.append(line)
@@ -946,9 +947,9 @@ def setup_global(
     if not home_resolved.is_dir():
         raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
 
-    agents_src = src / "AGENTS.md"
+    agents_src = src / TEMPLATE_REL_PATH
     if not agents_src.is_file():
-        raise FileNotFoundError(f"Source AGENTS.md not found: {agents_src}")
+        raise FileNotFoundError(f"Source AGENTS.md template not found: {agents_src}")
 
     template_text = agents_src.read_text(encoding="utf-8")
     date_str = stamp or date.today().isoformat()
@@ -1420,6 +1421,25 @@ def format_handoff_hints(
     return hints
 
 
+def format_global_overlap_hints(home_dir: Path) -> list[str]:
+    """Warn when a project install would duplicate rules already loaded from a managed global install."""
+    try:
+        home_resolved = home_dir.resolve()
+        if not home_resolved.is_dir():
+            return []
+        installed = _detect_installed_global_tools(home_resolved)
+    except (ValueError, OSError):
+        return []
+    if not installed:
+        return []
+    names = "、".join(GLOBAL_TOOL_SPECS[t].display_name for t in installed)
+    return [
+        f"[GLOBAL-OVERLAP] 本机已为 {names} 装了全局 {REPO_NAME} 底线；这些工具若同时读取项目 AGENTS.md，"
+        "托管规则会重复加载、白占上下文。个人项目只靠全局即可，可放弃本次项目接入；"
+        "多人协作仓需要项目内规则时保留，不想提交可加 --exclude-local-git。"
+    ]
+
+
 def _normalize_ignoring_date(text: str) -> str:
     return DATE_STRIP_RE.sub("YYYY-MM-DD", text.replace("\r\n", "\n").strip())
 
@@ -1483,9 +1503,9 @@ def setup_project(
     agents_existed_before = agents_dst.is_file()
 
     # 1. AGENTS.md (create if missing; append/update delimited block; full copies skip unless --force)
-    agents_src = src / "AGENTS.md"
+    agents_src = src / TEMPLATE_REL_PATH
     if not agents_src.is_file():
-        raise FileNotFoundError(f"Source AGENTS.md not found: {agents_src}")
+        raise FileNotFoundError(f"Source AGENTS.md template not found: {agents_src}")
     template_text = agents_src.read_text(encoding="utf-8")
 
     if not agents_existed_before:
@@ -1813,9 +1833,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.global_tools is not None:
         print("[ERROR] --global-tools requires --global or --remove-global.", file=sys.stderr)
         return 2
-    if args.home is not None and not has_handoff_action:
-        print("[ERROR] --home requires --global, --remove-global, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
-        return 2
     if not args.target:
         print("[ERROR] --target is required unless --global, --remove-global, --handoff-dir, or --clear-handoff-dir is specified.", file=sys.stderr)
         return 2
@@ -1840,6 +1857,8 @@ def main(argv: list[str] | None = None) -> int:
     for act in actions:
         print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
     for hint in format_env_hints(target_root.resolve(), git_probe, args.exclude_local_git):
+        print(hint)
+    for hint in format_global_overlap_hints(home_dir):
         print(hint)
     for hint in format_handoff_hints(
         home_dir,

@@ -1,10 +1,8 @@
-# AGENTS.md（全领域通用极简模板）
+# AGENTS.md · fl-ai-universal 自用
 
-> 复制到任意项目根目录即可使用。能由脚本/测试/linter 机械强制的规矩不写进文档，这里只留程序替代不了的红线与关键命令入口。
+> 本文件只管维护本仓。分发给其他项目的模板在 `templates/AGENTS.md`，别把本文件复制出去。
 
-1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。
-2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。
-3. **改动克制与临时文件**：只改当前目标范围，不做目标外重构；调整他人存量旧逻辑留回退线索，自写新代码保持干净不留废弃注释。临时文件依次放宿主指定的会话临时目录、`%TEMP%/ai-scratch/<项目名>/`（POSIX `/tmp/ai-scratch/<项目名>/`），仅沙箱禁止仓外写入时用仓内 `.ai-scratch/`（不为此改 `.gitignore`）；收尾只删本会话自建的临时项（不算第 4 条的不可逆删除，严禁整根或通配删除 `ai-scratch` 与 `%TEMP%`），并用 `git status --short` 确认无杂文件。
-4. **动手前复述与先确认**：中大型改动先用自己的话复述（≤5 行）问题、目标、前提与不做范围，涉及数据/状态再列状态流转与 3 条底线，已获批准不再追问；涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。
-5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（只读、12 KB 封顶，只确认范围时加 `--stat`），禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审/接力时按需读 `<fl-ai-universal>/multi-agent.md`。
-6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`
+1. **通用底线**：遵循 `templates/AGENTS.md` 第 1～5 条；本机已装全局 `fl-ai-universal` 规则时内容相同，无需再读。
+2. **测试命令**：`python -X utf8 -m unittest discover -s scripts -p "test_*.py"`，零依赖，只需 Python 3。
+3. **改模板要连带检查**：`templates/AGENTS.md` 会被复制进用户项目，也会派生全局规则；`GeneratedRulesBudgetTest` 卡字节预算与关键字，第 6 条标题和 `<fl-ai-universal>` 占位符被脚本按字面匹配，改动后必须跑测试。
+4. **文档分工**：`README.md` 给人看，`AI_SETUP.md` 给执行配置的 AI，`scripts/README.md` 是脚本参数与 Hook 配置的唯一维护点，同一事实只写一处。
