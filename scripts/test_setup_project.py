@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -18,9 +17,8 @@ import setup_project as sp
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-SKILL_SRC = REPO_ROOT / "skills" / "human-sync-gate" / "SKILL.md"
 
-# Released non-blocking SKILL.md before the Gate 1 recap, frozen to test its real hash.
+# A real official release of the retired human-sync-gate skill; its hash must stay in RETIRED_SKILL_LF_SHA256.
 PREVIOUS_SKILL_LF = """\
 ---
 name: human-sync-gate
@@ -110,19 +108,8 @@ def _create_dir_link(link_path: Path, target_path: Path) -> bool:
     return False
 
 
-def _synthetic_legacy_skill_lf() -> bytes:
-    return (
-        b"---\n"
-        b"name: human-sync-gate\n"
-        b"description: Legacy auto-popup skill fixture.\n"
-        b"---\n\n"
-        b"# Legacy Human Sync Gate\n"
-        b"Trigger right before closing a task and call ask_question.\n"
-    )
-
-
 class SetupProjectTest(unittest.TestCase):
-    def test_default_install_only_agents_no_skill_and_opt_in_mutually_exclusive(self) -> None:
+    def test_default_install_only_agents_and_retired_flags_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "fresh"
             target.mkdir()
@@ -147,30 +134,29 @@ class SetupProjectTest(unittest.TestCase):
             rerun, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-11")
             self.assertEqual(["SKIP"], [a.op for a in rerun])
 
-            # Mutually exclusive flags rejected cleanly.
-            with self.assertRaises(ValueError):
-                sp.setup_project(REPO_ROOT, target, with_human_sync=True, remove_human_sync=True)
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-X",
-                    "utf8",
-                    str(SCRIPTS_DIR / "setup_project.py"),
-                    "--target",
-                    str(target),
-                    "--with-human-sync",
-                    "--remove-human-sync",
-                ],
-                capture_output=True,
-                check=False,
-            )
-            self.assertNotEqual(0, proc.returncode)
+            # Retired flags and abbreviations are rejected by argparse before any write.
+            agents_before = (target / "AGENTS.md").read_bytes()
+            for retired in (
+                ["--with-human-sync"],
+                ["--remove-human-sync"],
+                ["--skip-agents"],
+                ["--date", "2026-12-12"],
+                ["--dry"],
+            ):
+                with self.subTest(flags=retired):
+                    proc = subprocess.run(
+                        [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"), "--target", str(target), *retired],
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(2, proc.returncode)
+                    self.assertEqual(agents_before, (target / "AGENTS.md").read_bytes())
+                    self.assertFalse((target / ".agents").exists())
 
     def test_dry_run_writes_zero_bytes_and_no_pycache_in_source_or_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src_copy = Path(tmp) / "src_repo"
             shutil.copytree(REPO_ROOT / "scripts", src_copy / "scripts", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            shutil.copytree(REPO_ROOT / "skills", src_copy / "skills")
             shutil.copy2(REPO_ROOT / "AGENTS.md", src_copy / "AGENTS.md")
             target = Path(tmp) / "target_proj"
             target.mkdir()
@@ -227,145 +213,50 @@ class SetupProjectTest(unittest.TestCase):
             rerun, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-11")
             self.assertEqual(["SKIP"], [a.op for a in rerun])
 
-    def test_legacy_skill_lf_and_crlf_detection_upgrade_removal_and_custom_protection(self) -> None:
-        self.assertEqual(64, len(sp.LEGACY_SKILL_LF_SHA256))
-        legacy_lf = _synthetic_legacy_skill_lf()
-        legacy_crlf = legacy_lf.replace(b"\n", b"\r\n")
-        legacy_hash = sp._lf_sha256(legacy_lf)
-        self.assertEqual(legacy_hash, sp._lf_sha256(legacy_crlf))
+    def test_retired_skill_cleanup_is_hash_gated_across_scopes(self) -> None:
+        self.assertEqual(3, len(sp.RETIRED_SKILL_LF_SHA256))
+        self.assertIn(sp._lf_sha256(PREVIOUS_SKILL_LF), sp.RETIRED_SKILL_LF_SHA256)
+        custom = PREVIOUS_SKILL_LF + b"Owner's additional instructions.\n"
+        codex_skill_rel = Path(".codex") / "skills" / "human-sync-gate" / "SKILL.md"
 
-        with mock.patch.object(sp, "KNOWN_LEGACY_SKILL_HASHES", sp.KNOWN_LEGACY_SKILL_HASHES | {legacy_hash}):
-            for label, payload in (("LF", legacy_lf), ("CRLF", legacy_crlf)):
-                with self.subTest(eol=label), tempfile.TemporaryDirectory() as tmp:
-                    target = Path(tmp) / f"proj_{label}"
-                    skill_path = target / sp.SKILL_REL_DIR / "SKILL.md"
-                    skill_path.parent.mkdir(parents=True)
-                    skill_path.write_bytes(payload)
+        for eol in (b"\n", b"\r\n"):
+            with self.subTest(eol=eol), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                skill = home / codex_skill_rel
+                skill.parent.mkdir(parents=True)
+                official_bytes = PREVIOUS_SKILL_LF.replace(b"\n", eol)
+                custom_bytes = custom.replace(b"\n", eol)
+                skill.write_bytes(official_bytes)
 
-                    # Default run surfaces [LEGACY-FOUND] without deleting or upgrading.
-                    acts_def, _ = sp.setup_project(REPO_ROOT, target, skip_agents=True, stamp="2026-12-10")
-                    self.assertEqual(["LEGACY-FOUND"], [a.op for a in acts_def])
-                    self.assertEqual(payload, skill_path.read_bytes())
+                # --global only reports an official copy: no REMOVE in preview or real run, bytes untouched.
+                for dry in (True, False):
+                    acts, _ = sp.setup_global(REPO_ROOT, home, tools=["codex"], dry_run=dry)
+                    ops = [(a.op, a.path) for a in acts]
+                    self.assertIn(("RETIRED-FOUND", str(skill)), ops)
+                    self.assertNotIn(("REMOVE", str(skill)), ops)
+                    self.assertEqual(official_bytes, skill.read_bytes())
 
-                    # --with-human-sync smoothly upgrades legacy official skill to new non-blocking copy.
-                    acts_up, _ = sp.setup_project(
-                        REPO_ROOT, target, skip_agents=True, with_human_sync=True, stamp="2026-12-10"
-                    )
-                    self.assertEqual(["UPDATE"], [a.op for a in acts_up])
-                    self.assertEqual(SKILL_SRC.read_bytes(), skill_path.read_bytes())
+                # A customized copy survives --remove-global.
+                skill.write_bytes(custom_bytes)
+                acts, _ = sp.remove_global(home, tools=["codex"])
+                self.assertIn(("SKIP", str(skill)), [(a.op, a.path) for a in acts])
+                self.assertEqual(custom_bytes, skill.read_bytes())
 
-                    # --remove-human-sync --dry-run only prints plan without deleting.
-                    acts_rm_dry, _ = sp.setup_project(
-                        REPO_ROOT, target, skip_agents=True, remove_human_sync=True, dry_run=True
-                    )
-                    self.assertEqual(["REMOVE"], [a.op for a in acts_rm_dry])
-                    self.assertTrue(skill_path.is_file())
+                # --remove-global removes an official copy (no source SKILL.md needed).
+                skill.write_bytes(official_bytes)
+                acts, _ = sp.remove_global(home, tools=["codex"])
+                self.assertIn(("REMOVE", str(skill)), [(a.op, a.path) for a in acts])
+                self.assertFalse((home / ".codex" / "skills").exists())
 
-                    # Real --remove-human-sync removes only target project's skill file.
-                    acts_rm, _ = sp.setup_project(REPO_ROOT, target, skip_agents=True, remove_human_sync=True)
-                    self.assertEqual(["REMOVE"], [a.op for a in acts_rm])
-                    self.assertFalse(skill_path.exists())
-                    self.assertTrue(SKILL_SRC.is_file())
-
-        # User-customized skill is protected on both --with-human-sync and --remove-human-sync without --force.
+        # Project mode only reports a retired copy and never modifies it.
         with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "custom_skill"
-            skill_path = target / sp.SKILL_REL_DIR / "SKILL.md"
-            skill_path.parent.mkdir(parents=True)
-            custom_bytes = b"# My Custom Skill\nDo my own thing.\n"
-            skill_path.write_bytes(custom_bytes)
-
-            acts_w, _ = sp.setup_project(REPO_ROOT, target, skip_agents=True, with_human_sync=True)
-            self.assertEqual(["SKIP"], [a.op for a in acts_w])
-            self.assertEqual(custom_bytes, skill_path.read_bytes())
-
-            acts_r, _ = sp.setup_project(REPO_ROOT, target, skip_agents=True, remove_human_sync=True)
-            self.assertEqual(["SKIP"], [a.op for a in acts_r])
-            self.assertEqual(custom_bytes, skill_path.read_bytes())
-
-    def test_previous_official_skill_lf_and_crlf_across_project_and_global_modes(self) -> None:
-        self.assertIn(sp._lf_sha256(PREVIOUS_SKILL_LF), sp.KNOWN_PREVIOUS_SKILL_HASHES)
-        current_skill = SKILL_SRC.read_bytes()
-        codex_skill = Path(".codex") / "skills" / "human-sync-gate" / "SKILL.md"
-        project_skill = sp.SKILL_REL_DIR / "SKILL.md"
-
-        for scope, rel_path in (("project", project_skill), ("global", codex_skill)):
-            for eol in (b"\n", b"\r\n"):
-                with self.subTest(scope=scope, eol=eol), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp).resolve()
-                    skill_path = root / rel_path
-                    skill_path.parent.mkdir(parents=True)
-                    previous_skill = PREVIOUS_SKILL_LF.replace(b"\n", eol)
-                    skill_path.write_bytes(previous_skill)
-
-                    if scope == "project":
-                        sync = partial(sp.setup_project, REPO_ROOT, root, skip_agents=True)
-                    else:
-                        sync = partial(sp.setup_global, REPO_ROOT, root, tools=["codex"], skip_agents=True)
-
-                    scan, _ = sync()
-                    self.assertEqual(["PREVIOUS-FOUND"], [action.op for action in scan])
-                    self.assertIn("Previous official non-blocking", scan[0].detail)
-                    self.assertEqual(previous_skill, skill_path.read_bytes())
-
-                    upgrade, _ = sync(with_human_sync=True)
-                    self.assertEqual(["UPDATE"], [action.op for action in upgrade])
-                    self.assertEqual(current_skill, skill_path.read_bytes())
-
-                    skill_path.write_bytes(previous_skill)
-                    removal_plan, _ = sync(remove_human_sync=True, dry_run=True)
-                    self.assertEqual(["REMOVE"], [action.op for action in removal_plan])
-                    self.assertEqual(previous_skill, skill_path.read_bytes())
-
-                    removal, _ = sync(remove_human_sync=True)
-                    self.assertEqual(["REMOVE"], [action.op for action in removal])
-                    self.assertFalse(skill_path.parent.exists())
-                    skill_path.parent.mkdir(parents=True)
-
-                    if scope == "global":
-                        skill_path.write_bytes(previous_skill)
-                        removal, _ = sp.remove_global(REPO_ROOT, root, tools=["codex"])
-                        self.assertIn(("REMOVE", str(skill_path)), [(action.op, action.path) for action in removal])
-                        self.assertFalse(skill_path.parent.exists())
-                        skill_path.parent.mkdir(parents=True)
-
-                    custom_skill = previous_skill + b"Owner's additional instructions." + eol
-                    skill_path.write_bytes(custom_skill)
-                    for operation in ("with_human_sync", "remove_human_sync"):
-                        actions, _ = sync(**{operation: True})
-                        self.assertEqual(["SKIP"], [action.op for action in actions])
-                        self.assertEqual(custom_skill, skill_path.read_bytes())
-
-                    if scope == "global":
-                        removal, _ = sp.remove_global(REPO_ROOT, root, tools=["codex"])
-                        self.assertIn(("SKIP", str(skill_path)), [(action.op, action.path) for action in removal])
-                        self.assertEqual(custom_skill, skill_path.read_bytes())
-
-    def test_skill_status_detail_carries_machine_readable_kind_in_both_scopes(self) -> None:
-        legacy_lf = _synthetic_legacy_skill_lf()
-        variants = (
-            ("CURRENT", "LEGACY-FOUND", SKILL_SRC.read_bytes()),
-            ("PREVIOUS", "PREVIOUS-FOUND", PREVIOUS_SKILL_LF),
-            ("LEGACY", "LEGACY-FOUND", legacy_lf),
-            ("CUSTOM", "LEGACY-FOUND", b"# My Custom Skill\nDo my own thing.\n"),
-        )
-        codex_skill = Path(".codex") / "skills" / "human-sync-gate" / "SKILL.md"
-        project_skill = sp.SKILL_REL_DIR / "SKILL.md"
-        with mock.patch.object(sp, "KNOWN_LEGACY_SKILL_HASHES", sp.KNOWN_LEGACY_SKILL_HASHES | {sp._lf_sha256(legacy_lf)}):
-            for scope, rel_path in (("project", project_skill), ("global", codex_skill)):
-                for kind, label, payload in variants:
-                    with self.subTest(scope=scope, kind=kind), tempfile.TemporaryDirectory() as tmp:
-                        root = Path(tmp).resolve()
-                        skill_path = root / rel_path
-                        skill_path.parent.mkdir(parents=True)
-                        skill_path.write_bytes(payload)
-                        if scope == "project":
-                            scan, _ = sp.setup_project(REPO_ROOT, root, skip_agents=True, dry_run=True)
-                        else:
-                            scan, _ = sp.setup_global(REPO_ROOT, root, tools=["codex"], skip_agents=True, dry_run=True)
-                        self.assertEqual([label], [action.op for action in scan])
-                        self.assertTrue(scan[0].detail.startswith(f"kind={kind}; "), scan[0].detail)
-                        self.assertEqual(payload, skill_path.read_bytes())
+            target = Path(tmp) / "proj"
+            skill = target / sp.RETIRED_SKILL_PROJECT_REL
+            skill.parent.mkdir(parents=True)
+            skill.write_bytes(PREVIOUS_SKILL_LF)
+            acts, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-10")
+            self.assertEqual(["CREATE", "RETIRED-FOUND"], [a.op for a in acts])
+            self.assertEqual(PREVIOUS_SKILL_LF, skill.read_bytes())
 
     def test_worktree_parent_subdir_and_broken_repo_subdir_exclude_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -452,198 +343,50 @@ class SetupProjectTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 sp.setup_project(REPO_ROOT, missing)
 
-    def test_boundary_check_blocks_junction_escape_for_install_upgrade_and_remove(self) -> None:
+    def test_retired_skill_probe_never_follows_links_out_of_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             outside = base / "outside_agents"
             ext_skill = outside / "skills" / "human-sync-gate" / "SKILL.md"
             ext_skill.parent.mkdir(parents=True)
-            ext_bytes = SKILL_SRC.read_bytes()
-            ext_skill.write_bytes(ext_bytes)
+            ext_skill.write_bytes(PREVIOUS_SKILL_LF)
 
             target = base / "proj"
             target.mkdir()
-            agents_path = target / "AGENTS.md"
-            agents_orig = b"# Custom Project AGENTS\n"
-            agents_path.write_bytes(agents_orig)
-
             if not _create_dir_link(target / ".agents", outside):
                 self.skipTest("neither Windows junction nor symlink creation permitted")
+            projects = [target]
+            nested = base / "proj_nested"
+            (nested / ".agents").mkdir(parents=True)
+            if _create_dir_link(nested / ".agents" / "skills", outside / "skills"):
+                projects.append(nested)
 
-            # --remove-human-sync (dry-run & real) and --with-human-sync (dry-run & real) must ALL fail with exit 2
-            # without planning [REMOVE]/[CREATE]/[UPDATE] or modifying external skill or local AGENTS.md.
-            for flags in (
-                ["--remove-human-sync", "--dry-run"],
-                ["--remove-human-sync", "--force"],
-                ["--with-human-sync", "--dry-run"],
-                ["--with-human-sync", "--force"],
-            ):
-                with self.subTest(flags=flags):
-                    proc = subprocess.run(
-                        [
-                            sys.executable,
-                            "-B",
-                            "-X",
-                            "utf8",
-                            str(SCRIPTS_DIR / "setup_project.py"),
-                            "--target",
-                            str(target),
-                            *flags,
-                        ],
-                        capture_output=True,
-                        check=False,
-                    )
-                    self.assertEqual(2, proc.returncode, proc.stdout.decode("utf-8", "replace"))
-                    self.assertNotIn(b"[REMOVE]", proc.stdout)
-                    self.assertNotIn(b"[UPDATE]", proc.stdout)
-                    self.assertIn(b"[ERROR]", proc.stderr)
-                    self.assertTrue(ext_skill.is_file())
-                    self.assertEqual(ext_bytes, ext_skill.read_bytes())
-                    self.assertEqual(agents_orig, agents_path.read_bytes())
+            for proj in projects:
+                with self.subTest(project=proj.name):
+                    acts, _ = sp.setup_project(REPO_ROOT, proj, stamp="2026-12-10")
+                    self.assertEqual(["CREATE"], [a.op for a in acts])
+                    self.assertEqual(PREVIOUS_SKILL_LF, ext_skill.read_bytes())
 
-            # Default run (without --with/--remove-human-sync) refuses traversing external .agents and never emits LEGACY-FOUND.
-            acts_def, _ = sp.setup_project(REPO_ROOT, target, skip_agents=True, stamp="2026-12-10")
-            self.assertEqual(["SKIP"], [a.op for a in acts_def])
-            self.assertNotIn("LEGACY-FOUND", [a.op for a in acts_def])
-            self.assertEqual(ext_bytes, ext_skill.read_bytes())
-
-            # Nested parent junction (.agents/skills -> outside/skills) is also blocked.
-            target2 = base / "proj_nested"
-            (target2 / ".agents").mkdir(parents=True)
-            if _create_dir_link(target2 / ".agents" / "skills", outside / "skills"):
-                with self.assertRaises(ValueError):
-                    sp.setup_project(REPO_ROOT, target2, remove_human_sync=True, dry_run=True)
-                with self.assertRaises(ValueError):
-                    sp.setup_project(REPO_ROOT, target2, with_human_sync=True, dry_run=True)
-                self.assertEqual(ext_bytes, ext_skill.read_bytes())
-
-    def test_force_scope_limited_to_explicit_operation_preserves_custom_agents(self) -> None:
+    def test_force_refreshes_full_agents_copy_only_when_requested(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "custom_proj"
             target.mkdir()
-
-            # Initialize from universal template, then customize build command in AGENTS.md.
             sp.setup_project(REPO_ROOT, target, stamp="2026-12-09")
             agents_path = target / "AGENTS.md"
-            custom_agents_text = agents_path.read_text(encoding="utf-8").replace(
-                "<按当前项目替换为真实构建 / 单测 / lint 命令>",
-                "`pytest -q --strict`",
+            custom_agents_bytes = (
+                agents_path.read_text(encoding="utf-8")
+                .replace("<按当前项目替换为真实构建 / 单测 / lint 命令>", "`pytest -q --strict`")
+                .encode("utf-8")
             )
-            custom_agents_bytes = custom_agents_text.encode("utf-8")
             agents_path.write_bytes(custom_agents_bytes)
 
-            skill_path = target / sp.SKILL_REL_DIR / "SKILL.md"
-            skill_path.parent.mkdir(parents=True)
-            custom_skill_bytes = b"# Customized Human Sync Skill\nMy own rules.\n"
-            skill_path.write_bytes(custom_skill_bytes)
-
-            # 1. --remove-human-sync --force --dry-run must NOT list [UPDATE] AGENTS.md.
-            dry_rm, _ = sp.setup_project(
-                REPO_ROOT, target, remove_human_sync=True, force=True, dry_run=True, stamp="2026-12-10"
-            )
-            self.assertEqual(["REMOVE"], [a.op for a in dry_rm])
-            self.assertEqual(custom_agents_bytes, agents_path.read_bytes())
-            self.assertTrue(skill_path.is_file())
-
-            # 2. Real --remove-human-sync --force removes customized skill while leaving AGENTS.md byte-identical.
-            real_rm, _ = sp.setup_project(
-                REPO_ROOT, target, remove_human_sync=True, force=True, stamp="2026-12-10"
-            )
-            self.assertEqual(["REMOVE"], [a.op for a in real_rm])
-            self.assertFalse(skill_path.exists())
+            keep, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-10")
+            self.assertEqual(["SKIP"], [a.op for a in keep])
             self.assertEqual(custom_agents_bytes, agents_path.read_bytes())
 
-            # 3. --with-human-sync --force overwrites customized skill while leaving AGENTS.md byte-identical.
-            skill_path.parent.mkdir(parents=True, exist_ok=True)
-            skill_path.write_bytes(custom_skill_bytes)
-            real_up, _ = sp.setup_project(
-                REPO_ROOT, target, with_human_sync=True, force=True, stamp="2026-12-10"
-            )
-            self.assertEqual(["SKIP", "UPDATE"], [a.op for a in real_up])
-            self.assertEqual(SKILL_SRC.read_bytes(), skill_path.read_bytes())
-            self.assertEqual(custom_agents_bytes, agents_path.read_bytes())
-
-            # 4. --force alone refreshes full AGENTS.md without overwriting customized SKILL.md.
-            skill_path.write_bytes(custom_skill_bytes)
-            solo_force, _ = sp.setup_project(REPO_ROOT, target, force=True, stamp="2026-12-10")
-            self.assertEqual(["UPDATE", "LEGACY-FOUND"], [a.op for a in solo_force])
-            self.assertEqual(custom_skill_bytes, skill_path.read_bytes())
+            refresh, _ = sp.setup_project(REPO_ROOT, target, force=True, stamp="2026-12-10")
+            self.assertEqual(["UPDATE"], [a.op for a in refresh])
             self.assertNotIn("pytest -q --strict", agents_path.read_text(encoding="utf-8"))
-
-    def test_remove_human_sync_never_touches_agents_or_writes_empty_project(self) -> None:
-        current_skill_bytes = SKILL_SRC.read_bytes()
-        user_agents = b"# My Rules\r\n\n1. Never touch prod.\n2. Keep mixed EOL intact.\r\n"
-        custom_skill = b"# My Custom Skill\nOwn rules.\n"
-
-        # Scenario A1: user-written AGENTS.md (no markers) + customized skill, with --force.
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "user_agents"
-            target.mkdir()
-            (target / "AGENTS.md").write_bytes(user_agents)
-            skill_path = target / sp.SKILL_REL_DIR / "SKILL.md"
-            skill_path.parent.mkdir(parents=True)
-            skill_path.write_bytes(custom_skill)
-
-            dry, _ = sp.setup_project(
-                REPO_ROOT, target, remove_human_sync=True, force=True, dry_run=True, stamp="2026-12-10"
-            )
-            self.assertEqual(["REMOVE"], [a.op for a in dry])
-            self.assertEqual(user_agents, (target / "AGENTS.md").read_bytes())
-            self.assertTrue(skill_path.is_file())
-
-            real, _ = sp.setup_project(
-                REPO_ROOT, target, remove_human_sync=True, force=True, stamp="2026-12-10"
-            )
-            self.assertEqual(["REMOVE"], [a.op for a in real])
-            self.assertFalse(skill_path.exists())
-            self.assertEqual(user_agents, (target / "AGENTS.md").read_bytes())
-
-        # Scenario A2: user-written AGENTS.md + official skill, no --force.
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "user_agents_official_skill"
-            target.mkdir()
-            (target / "AGENTS.md").write_bytes(user_agents)
-            skill_path = target / sp.SKILL_REL_DIR / "SKILL.md"
-            skill_path.parent.mkdir(parents=True)
-            skill_path.write_bytes(current_skill_bytes)
-
-            acts, _ = sp.setup_project(REPO_ROOT, target, remove_human_sync=True, stamp="2026-12-10")
-            self.assertEqual(["REMOVE"], [a.op for a in acts])
-            self.assertFalse(skill_path.exists())
-            self.assertEqual(user_agents, (target / "AGENTS.md").read_bytes())
-
-        # Scenario B: stale appended managed block + official skill must NOT trigger [UPDATE].
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "stale_block"
-            target.mkdir()
-            stale_agents = (
-                "# Project\r\n\r\n"
-                "<!-- fl-ai-universal:start | source: fl-ai-universal | date: 2020-01-01 -->\n"
-                "---\n\n"
-                "## fl-ai-universal 接入补充（2020-01-01 · 来自 fl-ai-universal）\n\n"
-                "1. 旧内容。\n"
-                "<!-- fl-ai-universal:end -->\n"
-            ).encode("utf-8")
-            (target / "AGENTS.md").write_bytes(stale_agents)
-            skill_path = target / sp.SKILL_REL_DIR / "SKILL.md"
-            skill_path.parent.mkdir(parents=True)
-            skill_path.write_bytes(current_skill_bytes)
-
-            acts, _ = sp.setup_project(REPO_ROOT, target, remove_human_sync=True, stamp="2026-12-10")
-            self.assertEqual(["REMOVE"], [a.op for a in acts])
-            self.assertFalse(skill_path.exists())
-            self.assertEqual(stale_agents, (target / "AGENTS.md").read_bytes())
-
-        # Scenario C: empty project (no AGENTS.md, no skill) must plan nothing and write zero files.
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "empty_project"
-            target.mkdir()
-
-            dry, _ = sp.setup_project(REPO_ROOT, target, remove_human_sync=True, dry_run=True, stamp="2026-12-10")
-            self.assertEqual(["SKIP"], [a.op for a in dry])
-            real, _ = sp.setup_project(REPO_ROOT, target, remove_human_sync=True, stamp="2026-12-10")
-            self.assertEqual(["SKIP"], [a.op for a in real])
-            self.assertEqual([], list(target.rglob("*")))
 
     def test_global_auto_detect_and_clean_uninstall_across_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -697,15 +440,17 @@ class SetupProjectTest(unittest.TestCase):
             acts_again, _ = sp.setup_global(REPO_ROOT, fake_home, stamp="2026-12-12")
             self.assertTrue(all(a.op == "SKIP" for a in acts_again), acts_again)
 
-            # 4. Opt-in --global --with-human-sync installs global skills across supporting tools.
-            skill_acts, _ = sp.setup_global(REPO_ROOT, fake_home, with_human_sync=True, stamp="2026-12-11")
-            self.assertEqual(3, sum(1 for a in skill_acts if a.op == "CREATE" and a.path.endswith("SKILL.md")))
-            self.assertEqual(SKILL_SRC.read_bytes(), plugin_skill.read_bytes())
-            self.assertEqual(SKILL_SRC.read_bytes(), (fake_home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md").read_bytes())
-            self.assertEqual(SKILL_SRC.read_bytes(), (fake_home / ".claude" / "skills" / "human-sync-gate" / "SKILL.md").read_bytes())
+            # 4. Official retired skills left by older versions are cleaned up by --remove-global.
+            for skill in (
+                plugin_skill,
+                fake_home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md",
+                fake_home / ".claude" / "skills" / "human-sync-gate" / "SKILL.md",
+            ):
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(PREVIOUS_SKILL_LF)
 
             # 5. --remove-global cleanly removes Antigravity plugin, restores Codex byte-for-byte, removes pure-managed Claude file & skills.
-            rm_acts, _ = sp.remove_global(REPO_ROOT, fake_home)
+            rm_acts, _ = sp.remove_global(fake_home)
             self.assertTrue(any(a.op == "REMOVE" for a in rm_acts))
             self.assertFalse(plugin_dir.exists())
             self.assertEqual(codex_orig, codex_agents.read_bytes())
@@ -724,38 +469,31 @@ class SetupProjectTest(unittest.TestCase):
             codex_agents = fake_home / ".codex" / "AGENTS.md"
             before_user = b"# Top Rules\r\nKeep CRLF here.\r\nAnd trailing LF line.\n"
             codex_agents.write_bytes(before_user)
-            sp.setup_global(REPO_ROOT, fake_home, tools=["codex", "gemini"], with_human_sync=True, stamp="2026-12-11")
+            sp.setup_global(REPO_ROOT, fake_home, tools=["codex", "gemini"], stamp="2026-12-11")
 
             after_user = b"\n# Bottom Rules\nAdded after install.\n"
             codex_agents.write_bytes(codex_agents.read_bytes() + after_user)
 
-            # Gemini CLI got global block in ~/.gemini/GEMINI.md and cleanly skipped SKILL.md.
+            # Gemini CLI got its global block in ~/.gemini/GEMINI.md.
             gemini_md = fake_home / ".gemini" / "GEMINI.md"
             self.assertTrue(gemini_md.is_file())
 
-            # Pure --global --remove-human-sync never modifies Codex rules.
-            codex_before_rm_skill = codex_agents.read_bytes()
-            rm_skill_acts, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["codex"], remove_human_sync=True, stamp="2026-12-11")
-            self.assertEqual(["REMOVE"], [a.op for a in rm_skill_acts])
-            self.assertEqual(codex_before_rm_skill, codex_agents.read_bytes())
-            self.assertFalse((fake_home / ".codex" / "skills" / "human-sync-gate").exists())
-
             # --remove-global removes managed block while preserving exact bytes (both CRLF and LF) of top & bottom sections.
-            sp.remove_global(REPO_ROOT, fake_home, tools=["codex", "gemini"])
+            sp.remove_global(fake_home, tools=["codex", "gemini"])
             self.assertEqual(before_user + after_user, codex_agents.read_bytes())
             self.assertFalse(gemini_md.exists())
 
             # Scenario B: Antigravity plugin with an extra user file keeps the extra file on --remove-global (both dry-run and real).
-            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], with_human_sync=True, stamp="2026-12-11")
+            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
             plugin_dir = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
             extra_user_file = plugin_dir / "my_notes.md"
             extra_user_file.write_text("do not delete me\n", encoding="utf-8")
 
-            dry_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], dry_run=True)
+            dry_rm, _ = sp.remove_global(fake_home, tools=["antigravity"], dry_run=True)
             self.assertTrue(any(a.op == "SKIP" and "extra user files" in a.detail for a in dry_rm), dry_rm)
             self.assertTrue((plugin_dir / "rules" / "AGENTS.md").is_file())
 
-            real_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            real_rm, _ = sp.remove_global(fake_home, tools=["antigravity"])
             self.assertTrue(any(a.op == "SKIP" and "extra user files" in a.detail for a in real_rm), real_rm)
             self.assertFalse((plugin_dir / "rules" / "AGENTS.md").exists())
             self.assertFalse((plugin_dir / "plugin.json").exists())
@@ -771,7 +509,7 @@ class SetupProjectTest(unittest.TestCase):
             self.assertEqual(["SKIP"], [a.op for a in acts_prot])
             self.assertEqual(custom_plugin_rules, (plugin_dir / "rules" / "AGENTS.md").read_bytes())
 
-            rm_prot, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            rm_prot, _ = sp.remove_global(fake_home, tools=["antigravity"])
             self.assertEqual(["SKIP"], [a.op for a in rm_prot])
             self.assertEqual(custom_plugin_rules, (plugin_dir / "rules" / "AGENTS.md").read_bytes())
 
@@ -791,7 +529,7 @@ class SetupProjectTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sp.setup_global(REPO_ROOT, fake_home, dry_run=True, stamp="2026-12-11")
                 with self.assertRaises(ValueError):
-                    sp.remove_global(REPO_ROOT, fake_home, dry_run=True)
+                    sp.remove_global(fake_home, dry_run=True)
                 self.assertEqual(outside_bytes, outside_agents.read_bytes())
 
             # 2. Empty home directory (no AI tools installed) exits 0 with GLOBAL-DETECT=NONE and creates nothing.
@@ -829,7 +567,7 @@ class SetupProjectTest(unittest.TestCase):
                 ["--global", "--target", str(proj), "--home", str(empty_home)],
                 ["--remove-global", "--target", str(proj), "--home", str(empty_home)],
                 ["--global", "--exclude-local-git", "--home", str(empty_home)],
-                ["--remove-global", "--with-human-sync", "--home", str(empty_home)],
+                ["--remove-global", "--force", "--home", str(empty_home)],
                 ["--target", str(proj), "--global-tools", "codex"],
                 ["--global", "--global-tools", "unknown_ide", "--home", str(empty_home)],
             ]
@@ -862,7 +600,7 @@ class SetupProjectTest(unittest.TestCase):
             self.assertIn("Unclosed", acts_in[0].detail)
             self.assertEqual(corrupt_bytes, codex_agents.read_bytes())
 
-            acts_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["codex"])
+            acts_rm, _ = sp.remove_global(fake_home, tools=["codex"])
             self.assertEqual(["SKIP"], [a.op for a in acts_rm])
             self.assertEqual(corrupt_bytes, codex_agents.read_bytes())
 
@@ -874,7 +612,7 @@ class SetupProjectTest(unittest.TestCase):
             codex_agents.write_bytes(inline_bytes)
             acts_app, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["codex"], stamp="2026-12-11")
             self.assertEqual(["APPEND"], [a.op for a in acts_app])
-            acts_un, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["codex"])
+            acts_un, _ = sp.remove_global(fake_home, tools=["codex"])
             self.assertEqual(["UPDATE"], [a.op for a in acts_un])
             self.assertEqual(inline_bytes, codex_agents.read_bytes())
 
@@ -892,7 +630,7 @@ class SetupProjectTest(unittest.TestCase):
                 "<!-- fl-ai-universal:end -->\n"
             ).encode("utf-8")
             codex_agents.write_bytes(dup_bytes)
-            acts_rm_dup, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["codex"])
+            acts_rm_dup, _ = sp.remove_global(fake_home, tools=["codex"])
             self.assertEqual(["UPDATE"], [a.op for a in acts_rm_dup])
             after_dup = codex_agents.read_text(encoding="utf-8")
             self.assertNotIn("old block 1", after_dup)
@@ -900,13 +638,13 @@ class SetupProjectTest(unittest.TestCase):
             self.assertIn("# User Middle\nKeep me.", after_dup)
             self.assertIn("project-scoped reference block", after_dup)
 
-    def test_global_antigravity_ownership_skill_only_and_empty_subdir_parity(self) -> None:
+    def test_global_antigravity_ownership_retired_skill_and_empty_subdir_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
             (fake_home / ".gemini" / "config").mkdir(parents=True)
             plugin_dir = fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
 
-            # 1. Custom plugin sharing name + displayName (different version/description) is protected even under --remove-global --force.
+            # 1. Custom plugin sharing name + displayName (different version/description) is protected on --remove-global.
             plugin_dir.mkdir(parents=True)
             custom_manifest = (
                 '{\n  "name": "fl-ai-universal",\n  "displayName": "FL AI Universal",\n'
@@ -917,10 +655,10 @@ class SetupProjectTest(unittest.TestCase):
             custom_skill = b"# My Custom Skill Inside Custom Plugin\n"
             (plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").write_bytes(custom_skill)
 
-            dry_rm, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], dry_run=True)
+            dry_rm, _ = sp.remove_global(fake_home, tools=["antigravity"], dry_run=True)
             self.assertEqual(["SKIP"], [a.op for a in dry_rm])
-            real_rm_force, specs_rm = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], force=True)
-            self.assertEqual(["SKIP"], [a.op for a in real_rm_force])
+            real_rm, _ = sp.remove_global(fake_home, tools=["antigravity"])
+            self.assertEqual(["SKIP"], [a.op for a in real_rm])
             self.assertEqual(custom_manifest, (plugin_dir / "plugin.json").read_bytes())
             self.assertEqual(custom_skill, (plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").read_bytes())
 
@@ -938,23 +676,15 @@ class SetupProjectTest(unittest.TestCase):
             (plugin_dir / "plugin.json").unlink()
             plugin_dir.rmdir()
 
-            # 2. --global --skip-agents --with-human-sync creates manifest + skill, and both pure skill remove & --remove-global work.
-            sk_acts, _ = sp.setup_global(
-                REPO_ROOT, fake_home, tools=["antigravity"], skip_agents=True, with_human_sync=True, stamp="2026-12-11"
-            )
-            self.assertTrue((plugin_dir / "plugin.json").is_file())
-            self.assertTrue((plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").is_file())
-            self.assertFalse((plugin_dir / "rules" / "AGENTS.md").exists())
-            self.assertEqual(["CREATE", "CREATE"], [a.op for a in sk_acts])
-
-            pure_rm_sk, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], remove_human_sync=True, stamp="2026-12-11")
-            self.assertEqual(["REMOVE"], [a.op for a in pure_rm_sk])
-            self.assertFalse((plugin_dir / "skills" / "human-sync-gate" / "SKILL.md").exists())
-            self.assertTrue((plugin_dir / "plugin.json").is_file())
-
-            # Re-add skill, then --remove-global removes manifest + skill + plugin_dir cleanly.
-            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], skip_agents=True, with_human_sync=True, stamp="2026-12-11")
-            sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            # 2. Managed plugin carrying an official retired skill: --global only reports it, --remove-global cleans everything.
+            sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            plugin_skill = plugin_dir / "skills" / "human-sync-gate" / "SKILL.md"
+            plugin_skill.parent.mkdir(parents=True)
+            plugin_skill.write_bytes(PREVIOUS_SKILL_LF)
+            up_acts, _ = sp.setup_global(REPO_ROOT, fake_home, tools=["antigravity"], stamp="2026-12-11")
+            self.assertEqual(["SKIP", "SKIP", "RETIRED-FOUND"], [a.op for a in up_acts])
+            self.assertEqual(PREVIOUS_SKILL_LF, plugin_skill.read_bytes())
+            sp.remove_global(fake_home, tools=["antigravity"])
             self.assertFalse(plugin_dir.exists())
 
             # 3. Uninstall leaving an empty user subdir reports retention in BOTH dry-run and real run, and subsequent --global reinstalls cleanly.
@@ -962,9 +692,9 @@ class SetupProjectTest(unittest.TestCase):
             empty_user_dir = plugin_dir / "my_empty_folder"
             empty_user_dir.mkdir()
 
-            dry_sub, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"], dry_run=True)
+            dry_sub, _ = sp.remove_global(fake_home, tools=["antigravity"], dry_run=True)
             self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in dry_sub), dry_sub)
-            real_sub, _ = sp.remove_global(REPO_ROOT, fake_home, tools=["antigravity"])
+            real_sub, _ = sp.remove_global(fake_home, tools=["antigravity"])
             self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in real_sub), real_sub)
             self.assertTrue(empty_user_dir.is_dir())
             self.assertFalse((plugin_dir / "plugin.json").exists())
@@ -978,7 +708,7 @@ class SetupProjectTest(unittest.TestCase):
             ok_hints = sp.format_global_hints(reinstall_specs, is_remove=False, dry_run=False, actions=reinstall_acts)
             self.assertTrue(any("[GLOBAL-ANTIGRAVITY]" in h for h in ok_hints), ok_hints)
 
-    def test_global_preflight_non_utf8_zero_partial_writes_and_pure_skill_uninstall(self) -> None:
+    def test_global_preflight_non_utf8_zero_partial_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
             (fake_home / ".gemini" / "config").mkdir(parents=True)
@@ -1031,20 +761,8 @@ class SetupProjectTest(unittest.TestCase):
             self.assertTrue(plugin_rules.is_file())
             self.assertEqual(cp1252_bytes, cp1252_codex.read_bytes())
 
-            # 3. Pure --global --remove-human-sync is NOT blocked when unrelated Codex AGENTS.md OR Gemini GEMINI.md is a directory.
-            cp1252_codex.unlink()
-            cp1252_codex.mkdir()
-            (fake_home / ".gemini" / "GEMINI.md").mkdir()
-            codex_skill = fake_home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md"
-            codex_skill.parent.mkdir(parents=True)
-            codex_skill.write_bytes(SKILL_SRC.read_bytes())
-            rm_sk_acts, _ = sp.setup_global(REPO_ROOT, fake_home, remove_human_sync=True, stamp="2026-12-11")
-            self.assertTrue(any(a.op == "REMOVE" and a.path.endswith("SKILL.md") for a in rm_sk_acts), rm_sk_acts)
-            self.assertFalse(codex_skill.exists())
-            self.assertTrue(cp1252_codex.is_dir())
-            self.assertTrue((fake_home / ".gemini" / "GEMINI.md").is_dir())
 
-    def test_global_roundtrip_blank_lines_fenced_examples_nested_manifest_and_empty_rules_dir(self) -> None:
+    def test_global_roundtrip_blank_lines_fenced_examples_and_nested_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
@@ -1055,21 +773,21 @@ class SetupProjectTest(unittest.TestCase):
             for sample in (b"solo\n\n", b"top\r\nbottom\n\n", b"top\r\nbottom\r\n\r\n"):
                 codex_md.write_bytes(sample)
                 sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
-                sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+                sp.remove_global(home1, tools=["codex"])
                 self.assertEqual(sample, codex_md.read_bytes(), f"Byte mismatch for {sample!r}")
 
             # Whitespace-only content appended after the managed block is preserved on uninstall.
             codex_md.write_bytes(b"solo\n")
             sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
             codex_md.write_bytes(codex_md.read_bytes() + b"\t \r\n")
-            sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+            sp.remove_global(home1, tools=["codex"])
             self.assertEqual(b"solo\n\t \r\n", codex_md.read_bytes())
 
             # Pure block + trailing user whitespace keeps the whitespace and does NOT delete the file.
             codex_md.unlink()
             sp.setup_global(REPO_ROOT, home1, tools=["codex"], stamp="2026-12-11")
             codex_md.write_bytes(codex_md.read_bytes() + b"\t \r\n")
-            sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+            sp.remove_global(home1, tools=["codex"])
             self.assertEqual(b"\t \r\n", codex_md.read_bytes())
 
             # 2. Fenced code block examples, 4-space indented code examples, and `scope: global-example` are NOT overwritten or deleted;
@@ -1094,7 +812,7 @@ class SetupProjectTest(unittest.TestCase):
             self.assertIn(b"example body", codex_md.read_bytes())
             self.assertIn(b"indented example body", codex_md.read_bytes())
             self.assertIn(b"near-match scope body", codex_md.read_bytes())
-            acts_fu, _ = sp.remove_global(REPO_ROOT, home1, tools=["codex"])
+            acts_fu, _ = sp.remove_global(home1, tools=["codex"])
             self.assertEqual(["UPDATE"], [a.op for a in acts_fu])
             self.assertEqual(fenced_example, codex_md.read_bytes())
 
@@ -1129,7 +847,7 @@ class SetupProjectTest(unittest.TestCase):
                 self.assertFalse(any("[GLOBAL-ANTIGRAVITY]" in h for h in ni_hints), ni_hints)
                 self.assertTrue(any("[GLOBAL-WARN]" in h for h in ni_hints), ni_hints)
 
-                acts_nr, _ = sp.remove_global(REPO_ROOT, home_nested, tools=["antigravity"], force=True)
+                acts_nr, _ = sp.remove_global(home_nested, tools=["antigravity"])
                 self.assertEqual(["SKIP"], [a.op for a in acts_nr])
                 self.assertEqual(nested_bytes, nested_manifest.read_bytes())
                 self.assertEqual(custom_sk_bytes, custom_sk.read_bytes())
@@ -1144,24 +862,10 @@ class SetupProjectTest(unittest.TestCase):
             ext_manifest_dict["disabled"] = True
             ext_manifest_bytes = (sp.json.dumps(ext_manifest_dict, indent=2) + "\n").encode("utf-8")
             (pdir3 / "plugin.json").write_bytes(ext_manifest_bytes)
-            acts_er, _ = sp.remove_global(REPO_ROOT, home3, tools=["antigravity"])
+            acts_er, _ = sp.remove_global(home3, tools=["antigravity"])
             self.assertEqual(["SKIP"], [a.op for a in acts_er])
             self.assertEqual(ext_manifest_bytes, (pdir3 / "plugin.json").read_bytes())
 
-            # 5. Skill-only Antigravity install + user empty `rules/` dir: dry-run and real uninstall both report retention.
-            home4 = base / "home_empty_rules"
-            (home4 / ".gemini" / "config").mkdir(parents=True)
-            pdir4 = home4 / sp.ANTIGRAVITY_PLUGIN_REL_DIR
-            sp.setup_global(
-                REPO_ROOT, home4, tools=["antigravity"], skip_agents=True, with_human_sync=True, stamp="2026-12-11"
-            )
-            (pdir4 / "rules").mkdir()
-            dry_er, _ = sp.remove_global(REPO_ROOT, home4, tools=["antigravity"], dry_run=True)
-            self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in dry_er), dry_er)
-            real_er, _ = sp.remove_global(REPO_ROOT, home4, tools=["antigravity"])
-            self.assertTrue(any(a.op == "SKIP" and "extra user files or directories" in a.detail for a in real_er), real_er)
-            self.assertTrue((pdir4 / "rules").is_dir())
-            self.assertFalse((pdir4 / "plugin.json").exists())
 
     def test_handoff_dir_global_late_opt_in_update_clear_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1191,7 +895,6 @@ class SetupProjectTest(unittest.TestCase):
                 [
                     sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
                     "--global", "--global-tools", "antigravity,codex", "--home", str(fake_home),
-                    "--date", "2026-12-14",
                 ],
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
@@ -1205,6 +908,21 @@ class SetupProjectTest(unittest.TestCase):
             self.assertNotIn("handoff.py", ag_rules.read_text(encoding="utf-8"))
             self.assertNotIn("handoff.py", codex_rules.read_text(encoding="utf-8"))
 
+            # Official retired skills left by an older version must survive every handoff/upgrade step below.
+            official_crlf = PREVIOUS_SKILL_LF.replace(b"\n", b"\r\n")
+            retired_skills = [
+                fake_home / sp.ANTIGRAVITY_PLUGIN_REL_DIR / "skills" / "human-sync-gate" / "SKILL.md",
+                fake_home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md",
+            ]
+            for skill in retired_skills:
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(official_crlf)
+
+            def assert_skills_untouched(proc: subprocess.CompletedProcess) -> None:
+                for skill in retired_skills:
+                    self.assertNotIn(f"[REMOVE] {skill}", proc.stdout)
+                    self.assertEqual(official_crlf, skill.read_bytes())
+
             # 3. Later, user opts in via standalone --handoff-dir --dry-run (no files created yet).
             p_late_dry = subprocess.run(
                 [
@@ -1214,8 +932,10 @@ class SetupProjectTest(unittest.TestCase):
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
             self.assertEqual(0, p_late_dry.returncode, p_late_dry.stderr)
+            assert_skills_untouched(p_late_dry)
             self.assertIn("[HANDOFF=PREVIEW]", p_late_dry.stdout)
             self.assertIn("[HANDOFF-SYNC]", p_late_dry.stdout)
+            self.assertEqual(2, p_late_dry.stdout.count("[RETIRED-FOUND]"))
             self.assertFalse(custom_handoff.exists())
             self.assertFalse((fake_home / ".config" / "fl-ai-universal" / "handoff.json").exists())
 
@@ -1223,11 +943,12 @@ class SetupProjectTest(unittest.TestCase):
             p_late = subprocess.run(
                 [
                     sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
-                    "--handoff-dir", str(custom_handoff), "--home", str(fake_home), "--date", "2026-12-14",
+                    "--handoff-dir", str(custom_handoff), "--home", str(fake_home),
                 ],
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
             self.assertEqual(0, p_late.returncode, p_late.stderr)
+            assert_skills_untouched(p_late)
             self.assertIn("[HANDOFF=CONFIGURED]", p_late.stdout)
             self.assertTrue(custom_handoff.is_dir())
             self.assertTrue((fake_home / ".config" / "fl-ai-universal" / "handoff.json").is_file())
@@ -1244,11 +965,12 @@ class SetupProjectTest(unittest.TestCase):
             p_upgrade = subprocess.run(
                 [
                     sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
-                    "--global", "--global-tools", "antigravity,codex", "--home", str(fake_home), "--date", "2026-12-15",
+                    "--global", "--global-tools", "antigravity,codex", "--home", str(fake_home),
                 ],
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
             self.assertEqual(0, p_upgrade.returncode, p_upgrade.stderr)
+            assert_skills_untouched(p_upgrade)
             self.assertIn("[HANDOFF=CONFIGURED]", p_upgrade.stdout)
             self.assertIn(custom_handoff.resolve().as_posix(), ag_rules.read_text(encoding="utf-8"))
 
@@ -1256,11 +978,12 @@ class SetupProjectTest(unittest.TestCase):
             p_change = subprocess.run(
                 [
                     sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
-                    "--handoff-dir", str(custom_handoff_b), "--home", str(fake_home), "--date", "2026-12-15",
+                    "--handoff-dir", str(custom_handoff_b), "--home", str(fake_home),
                 ],
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
             self.assertEqual(0, p_change.returncode, p_change.stderr)
+            assert_skills_untouched(p_change)
             self.assertTrue(custom_handoff_b.is_dir())
             self.assertIn(custom_handoff_b.resolve().as_posix(), ag_rules.read_text(encoding="utf-8"))
             self.assertTrue(history_file.is_file(), "Changing handoff dir must preserve old directory and files")
@@ -1269,11 +992,12 @@ class SetupProjectTest(unittest.TestCase):
             p_clear = subprocess.run(
                 [
                     sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
-                    "--clear-handoff-dir", "--home", str(fake_home), "--date", "2026-12-15",
+                    "--clear-handoff-dir", "--home", str(fake_home),
                 ],
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
             self.assertEqual(0, p_clear.returncode, p_clear.stderr)
+            assert_skills_untouched(p_clear)
             self.assertIn("[HANDOFF=CLEARED]", p_clear.stdout)
             self.assertFalse((fake_home / ".config" / "fl-ai-universal" / "handoff.json").exists())
             self.assertNotIn("handoff.py", ag_rules.read_text(encoding="utf-8"))
@@ -1290,6 +1014,7 @@ class SetupProjectTest(unittest.TestCase):
                 text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
             )
             self.assertEqual(0, p_def.returncode, p_def.stderr)
+            assert_skills_untouched(p_def)
             default_dir = fake_home / ".fl-ai-handoff"
             self.assertTrue(default_dir.is_dir())
             default_note = default_dir / "keep.md"
@@ -1305,6 +1030,8 @@ class SetupProjectTest(unittest.TestCase):
             )
             self.assertEqual(0, p_rm_partial.returncode, p_rm_partial.stderr)
             self.assertTrue((fake_home / ".config" / "fl-ai-universal" / "handoff.json").is_file())
+            self.assertFalse(retired_skills[1].exists())
+            self.assertEqual(official_crlf, retired_skills[0].read_bytes())
 
             # Full --remove-global removes handoff.json while keeping ~/.fl-ai-handoff files intact.
             p_rm_full = subprocess.run(
@@ -1318,6 +1045,7 @@ class SetupProjectTest(unittest.TestCase):
             self.assertIn("[HANDOFF=REMOVE]", p_rm_full.stdout)
             self.assertFalse((fake_home / ".config" / "fl-ai-universal" / "handoff.json").exists())
             self.assertTrue(default_note.is_file())
+            self.assertFalse(retired_skills[0].exists())
 
     def test_handoff_dir_project_mode_isolation_and_bad_cli_combinations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

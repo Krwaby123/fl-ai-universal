@@ -9,9 +9,8 @@ Design goals:
      (`??`), plus committed ranges via `--base <ref>`.
   4. Physical context-budget guardrails:
      - Hard total byte cap (default 12 KB) and per-file line/byte caps.
-     - Never runs `-w` on indentation-sensitive languages (.py, .yml, .yaml, Makefile...).
      - Truncated diffs retain all hunk headers (line ranges & function context) + drill-down cmd.
-     - Automatically filters lockfiles, build artifacts, binaries, whitespace-only edits,
+     - Automatically filters lockfiles, build artifacts, binaries,
        oversized data files, and deleted-file bulk bodies while keeping the top manifest 100% transparent.
 """
 from __future__ import annotations
@@ -44,14 +43,6 @@ DEFAULT_LARGE_DATA_BYTES = 20480   # 20 KB cap before data files (.json/.csv/.sq
 DEFAULT_MAX_UNTRACKED_PER_DIR = 30
 DEFAULT_MAX_HUNK_HEADERS = 25
 LINE_SCAN_IO_CAP_BYTES = 2 * 1024 * 1024  # 2 MB cap for exact line counting
-
-INDENT_SENSITIVE_EXTS = {
-    ".py", ".pyi", ".yml", ".yaml", ".pug", ".jade", ".haml", ".sass",
-    ".coffee", ".nim", ".hs", ".mk",
-}
-INDENT_SENSITIVE_NAMES = {
-    "makefile", "gnumakefile", "justfile",
-}
 
 LOCK_FILENAMES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock",
@@ -570,14 +561,6 @@ def format_size(num_bytes: int | None) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
-def is_indent_sensitive(rel_path: str) -> bool:
-    p = Path(rel_path)
-    name_low = p.name.lower()
-    if name_low in INDENT_SENSITIVE_NAMES:
-        return True
-    return p.suffix.lower() in INDENT_SENSITIVE_EXTS
-
-
 def is_test_path(rel_path: str) -> bool:
     norm = normalize_rel_path(rel_path).lower()
     parts = norm.split("/")
@@ -971,16 +954,8 @@ def enrich_entries(
     return enriched
 
 
-def get_tracked_diff(
-    repo_root: Path,
-    rel_path: str,
-    base_spec: str | None,
-    *,
-    ignore_all_space: bool = False,
-) -> str:
+def get_tracked_diff(repo_root: Path, rel_path: str, base_spec: str | None) -> str:
     diff_flags = ["--ignore-cr-at-eol", "-U3", "--no-ext-diff", "--no-textconv"]
-    if ignore_all_space:
-        diff_flags.append("-w")
     if base_spec is None:
         args = ["diff", "HEAD", *diff_flags, "--", rel_path]
     else:
@@ -1117,26 +1092,12 @@ def render_tracked_diff_section(
         full, stub = render_untracked_or_new_section(repo_root, entry, cfg, repo_arg)
         return full, stub, None
 
-    raw_diff = get_tracked_diff(repo_root, entry.path, base_spec, ignore_all_space=False)
+    raw_diff = get_tracked_diff(repo_root, entry.path, base_spec)
     if not raw_diff.strip():
         return None, None, "NO-DIFF"
 
-    indent_sensitive = is_indent_sensitive(entry.path)
-    used_diff_w = False
-
-    if not indent_sensitive:
-        diff_w = get_tracked_diff(repo_root, entry.path, base_spec, ignore_all_space=True)
-        if not diff_w.strip():
-            return None, None, "WHITESPACE-ONLY"
-        raw_lines_count = len(raw_diff.splitlines())
-        diff_w_lines_count = len(diff_w.splitlines())
-        if raw_lines_count > cfg.max_file_lines and diff_w_lines_count <= cfg.max_file_lines:
-            raw_diff = diff_w
-            used_diff_w = True
-
     diff_lines = raw_diff.splitlines()
     stat_tag = _format_stat_tag(entry)
-    extra_tag = " [DIFF-W: formatting noise suppressed]" if used_diff_w else ""
     headers, total_hunks = extract_hunk_headers(raw_diff)
     first_line_hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
     drill = build_drill_cmd(entry.path, first_line_hint, repo_arg)
@@ -1145,7 +1106,7 @@ def render_tracked_diff_section(
     if total_hunks > len(headers):
         hunk_block += f"\n  ... (+{total_hunks - len(headers)} more hunks)"
 
-    stub_parts = [f"=== {entry.status} {entry.path}{stat_tag}{extra_tag} [TRUNCATED: {len(diff_lines)} diff lines] ==="]
+    stub_parts = [f"=== {entry.status} {entry.path}{stat_tag} [TRUNCATED: {len(diff_lines)} diff lines] ==="]
     if hunk_block:
         stub_parts.append("Hunks:\n" + hunk_block)
     stub_parts.append(f"Drill-down: {drill}")
@@ -1154,7 +1115,8 @@ def render_tracked_diff_section(
     if len(diff_lines) > cfg.max_file_lines:
         return stub, stub, None
 
-    full = f"=== {entry.status} {entry.path}{stat_tag}{extra_tag} ===\n{raw_diff.rstrip()}\n"
+    body = raw_diff.rstrip("\r\n")  # keep trailing spaces on the last diff line
+    full = f"=== {entry.status} {entry.path}{stat_tag} ===\n{body}\n"
     return full, stub, None
 
 
@@ -1284,33 +1246,23 @@ def handle_single_file_mode(
 
     # Without --lines: if inside a Git repo and the file has a tracked diff, show its diff first.
     if repo_root is not None and (base_spec is not None or has_git_head(repo_root)):
-        diff_text = get_tracked_diff(repo_root, rel_path, base_spec, ignore_all_space=False)
+        diff_text = get_tracked_diff(repo_root, rel_path, base_spec)
         if not diff_text.strip() and base_spec is not None:
             # Explicit --base with zero changes: never fall back to reading the on-disk file.
             return 0, f"=== DIFF {rel_path} (base={base_spec}) [NO-CHANGES] ===\n"
         if diff_text.strip():
-            indent_sensitive = is_indent_sensitive(rel_path)
-            used_w = False
-            if not indent_sensitive:
-                diff_w = get_tracked_diff(repo_root, rel_path, base_spec, ignore_all_space=True)
-                if not diff_w.strip():
-                    return 0, f"=== DIFF {rel_path} [WHITESPACE-ONLY] ===\n"
-                if len(diff_text.splitlines()) > cfg.max_file_lines and len(diff_w.splitlines()) <= cfg.max_file_lines:
-                    diff_text = diff_w
-                    used_w = True
             diff_lines = diff_text.splitlines()
             if not include_deleted and not abs_path.exists():
                 return 0, cap_utf8_output(
                     f"=== D {rel_path} ({len(diff_lines)} diff lines) [DELETED; pass --include-deleted to view] ===\n",
                     cfg.max_bytes,
                 )
-            tag = " [DIFF-W]" if used_w else ""
             if len(diff_lines) > cfg.max_file_lines:
                 headers, total_hunks = extract_hunk_headers(diff_text)
                 hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
                 drill = build_drill_cmd(rel_path, hint, repo_arg)
                 out_lines = [
-                    f"=== DIFF {rel_path}{tag} [TRUNCATED: {len(diff_lines)} lines > {cfg.max_file_lines}] ===",
+                    f"=== DIFF {rel_path} [TRUNCATED: {len(diff_lines)} lines > {cfg.max_file_lines}] ===",
                     "Hunks:",
                     *[f"  {h}" for h in headers],
                 ]
@@ -1321,8 +1273,9 @@ def handle_single_file_mode(
                     f"Or raise cap: {build_drill_cmd(rel_path, None, repo_arg)} --max-file-lines {min(len(diff_lines), 500)}"
                 )
                 return 0, cap_utf8_output("\n".join(out_lines) + "\n", cfg.max_bytes)
+            body = diff_text.rstrip("\r\n")  # keep trailing spaces on the last diff line
             return 0, cap_utf8_output(
-                f"=== DIFF {rel_path}{tag} ===\n{diff_text.rstrip()}\n",
+                f"=== DIFF {rel_path} ===\n{body}\n",
                 cfg.max_bytes,
             )
 
@@ -1402,7 +1355,7 @@ def build_report(
             + f"[safe_diff] Clean ({scope}): 0 changed or untracked files.\n"
         )
 
-    # Pre-render sections so dynamic skips (e.g. WHITESPACE-ONLY) reflect accurately in the manifest!
+    # Pre-render sections so dynamic skips (e.g. NO-DIFF) reflect accurately in the manifest!
     rendered: list[tuple[ChangeEntry, str, str]] = []
     if not stat_only:
         for e in entries:

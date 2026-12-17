@@ -1,32 +1,17 @@
 #!/usr/bin/env python3
 """Zero-dependency project-local & optional user-global bootstrapper for fl-ai-universal.
 
-Supports two explicit modes (never mixes them; default is project-local on demand):
-  A. Project-local mode (--target <dir>, default; never touches global configs):
-     1. AGENTS.md (default):
-        - If missing: copies fl-ai-universal/AGENTS.md with local paths filled in.
-        - If already exists: NEVER overwrites user content; appends a clearly
-          delimited dated block (divider + date + repo name + start/end markers),
-          preserving exact LF/CRLF bytes outside the managed block.
-     2. human-sync-gate skill (strictly OPT-IN via --with-human-sync):
-        - Default install does NOT install any skill.
-        - Detects older official copies by LF-normalized SHA-256 and reports
-          [PREVIOUS-FOUND] or [LEGACY-FOUND] on default runs. Upgrades under
-          --with-human-sync or removes under --remove-human-sync, protecting
-          user-modified skills unless --force.
-     3. Shared Git repo probe (via safe_diff.probe_git_repo):
-        - Correctly handles normal repos, linked worktrees (--git-path info/exclude),
-          parent-repo subdirectories (never mutates parent info/exclude), broken
-          .git markers / broken-repo subdirectories (UNREADABLE), and non-Git dirs
-          with plain-language AI onboarding hints (never runs `git init` silently).
-  B. Opt-in global mode (--global / --remove-global):
-     - Auto-detects ONLY already-installed AI tool config directories under $HOME
-       (Antigravity plugin ~/.gemini/config/plugins/fl-ai-universal, Codex
-       ~/.codex/AGENTS.md, Claude Code ~/.claude/CLAUDE.md, Gemini CLI
-       ~/.gemini/GEMINI.md) and never creates hidden directories for uninstalled tools.
-     - Appends a delimited managed block (never overwrites user rules), optionally
-       registers global human-sync-gate skill (--with-human-sync), and supports
-       clean byte-preserving uninstall (--remove-global).
+A. Project-local mode (--target <dir>; never touches global configs):
+   - AGENTS.md: copies the template with local paths filled in when missing; otherwise
+     appends or refreshes one delimited managed block, preserving bytes outside it.
+   - --exclude-local-git writes only the repo's own info/exclude (via safe_diff.probe_git_repo);
+     never runs `git init` and never mutates a parent repo.
+B. Opt-in global mode (--global / --remove-global):
+   - Touches only already-installed tools under $HOME (Antigravity plugin, Codex ~/.codex/AGENTS.md,
+     Claude Code ~/.claude/CLAUDE.md, Gemini CLI ~/.gemini/GEMINI.md); appends a managed block and
+     supports byte-preserving uninstall.
+   - Official copies of the retired human-sync-gate skill (matched by frozen hashes) are removed;
+     customized copies are always kept.
 """
 from __future__ import annotations
 
@@ -84,14 +69,16 @@ MANAGED_BLOCK_RE = re.compile(
 )
 DATE_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
-# Official LF-normalized SHA-256 of the legacy mandatory-popup SKILL.md.
-LEGACY_SKILL_LF_SHA256 = "1320f315ab7a27729cc304e61cfadf13f6223408586f3f1c624de0eec7b8fa9e"
-KNOWN_LEGACY_SKILL_HASHES = {LEGACY_SKILL_LF_SHA256}
-
-# Official non-blocking SKILL.md before the Gate 1 goals-and-scope recap.
-KNOWN_PREVIOUS_SKILL_HASHES = {"e07fe2484ed683c87531baac138c33e10c71c73a97d5f5da379750d225992510"}
-
-SKILL_REL_DIR = Path(".agents") / "skills" / "human-sync-gate"
+# Retired human-sync-gate skill (folded into AGENTS.md): LF-normalized SHA-256 of every official
+# release, frozen so upgrades and uninstalls can still clean up official copies without the source file.
+RETIRED_SKILL_LF_SHA256 = frozenset(
+    {
+        "1320f315ab7a27729cc304e61cfadf13f6223408586f3f1c624de0eec7b8fa9e",  # legacy auto-popup
+        "e07fe2484ed683c87531baac138c33e10c71c73a97d5f5da379750d225992510",  # non-blocking, pre Gate 1 recap
+        "8a74507a377741d109210a2229977b4d33fc650edc7db1685f54c88badb1d5f3",  # final release
+    }
+)
+RETIRED_SKILL_PROJECT_REL = Path(".agents") / "skills" / "human-sync-gate" / "SKILL.md"
 
 GLOBAL_TOOL_ORDER = ("antigravity", "codex", "claude", "gemini")
 ANTIGRAVITY_PLUGIN_REL_DIR = Path(".gemini") / "config" / "plugins" / REPO_NAME
@@ -99,6 +86,8 @@ ANTIGRAVITY_NESTED_MANIFEST_RELS = (
     Path(".antigravity-plugin") / "plugin.json",
     Path(".gemini-plugin") / "plugin.json",
 )
+# Frozen: installed manifests are matched by exact dict equality, so changing any field
+# would turn every existing install into an unmanaged conflict.
 ANTIGRAVITY_PLUGIN_DISPLAY_NAME = "FL AI Universal"
 ANTIGRAVITY_PLUGIN_DESCRIPTION = (
     "Minimal universal AI guardrails: 6 core behavior rules, context-safe diff workflow, "
@@ -109,7 +98,7 @@ ANTIGRAVITY_PLUGIN_VERSION = "1.0.0"
 
 @dataclass
 class Action:
-    op: str  # CREATE | APPEND | UPDATE | SKIP | REMOVE | LEGACY-FOUND | PREVIOUS-FOUND
+    op: str  # CREATE | APPEND | UPDATE | SKIP | REMOVE | RETIRED-FOUND
     path: str
     detail: str
 
@@ -121,7 +110,7 @@ class GlobalToolSpec:
     detect_rel_dir: Path
     mode: str  # "antigravity_plugin" | "managed_file"
     rules_rel_path: Path
-    skill_rel_path: Path | None
+    skill_rel_path: Path | None  # retired human-sync-gate skill location (cleanup only)
     plugin_rel_dir: Path | None = None
 
 
@@ -634,7 +623,6 @@ def _detect_global_tools(
     requested_tools: list[str] | None,
     *,
     for_remove: bool = False,
-    skill_only: bool = False,
 ) -> tuple[list[GlobalToolSpec], list[Action]]:
     """Return (selected_specs, skip_actions_for_missing_explicit_tools)."""
     home_resolved = home_dir.resolve()
@@ -663,8 +651,6 @@ def _detect_global_tools(
     antigravity_present = False
     for tool_id in GLOBAL_TOOL_ORDER:
         spec = GLOBAL_TOOL_SPECS[tool_id]
-        if skill_only and spec.skill_rel_path is None:
-            continue
         if not _rel_path_exists_no_follow(home_resolved, spec.detect_rel_dir):
             continue
         detect_path = _validate_rel_path(
@@ -702,125 +688,66 @@ def _detect_global_tools(
     return selected, skips
 
 
-def _sync_skill_file(
-    skill_dst: Path,
-    src_skill_bytes: bytes,
-    *,
-    scope_label: str,
-    dry_run: bool,
-    with_human_sync: bool,
-    remove_human_sync: bool,
-    force_skill: bool,
-    prune_stop_dir: Path | None = None,
+def _remove_retired_skill(
+    skill_dst: Path, *, scope_label: str, dry_run: bool, prune_stop_dir: Path
 ) -> tuple[list[Action], bool]:
-    """Shared install/upgrade/uninstall/detect helper for human-sync-gate SKILL.md."""
-    actions: list[Action] = []
-    skill_exists = skill_dst.is_file()
-    skill_removed = False
+    """Remove an official copy of the retired human-sync-gate skill; customized copies are always kept."""
+    if not skill_dst.is_file():
+        return [], False
+    if _lf_sha256(skill_dst.read_bytes()) not in RETIRED_SKILL_LF_SHA256:
+        detail = f"Customized {scope_label} human-sync-gate skill kept (feature retired; delete manually if unwanted)"
+        return [Action("SKIP", str(skill_dst), detail)], False
+    if not dry_run:
+        skill_dst.unlink()
+        _prune_empty_dirs(skill_dst.parent, prune_stop_dir)
+    return [Action("REMOVE", str(skill_dst), f"Removed retired official {scope_label} human-sync-gate skill")], True
 
-    if with_human_sync:
-        if not skill_exists:
-            if not dry_run:
-                _atomic_write_bytes(skill_dst, src_skill_bytes)
-            actions.append(
-                Action("CREATE", str(skill_dst), f"Installed opt-in {scope_label} human-sync-gate skill (non-blocking)")
-            )
-        else:
-            kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-            if kind == "CURRENT":
-                actions.append(Action("SKIP", str(skill_dst), f"{scope_label.capitalize()} human-sync-gate skill already up-to-date"))
-            elif kind in ("PREVIOUS", "LEGACY"):
-                if not dry_run:
-                    _atomic_write_bytes(skill_dst, src_skill_bytes)
-                detail = (
-                    f"Upgraded previous official non-blocking {scope_label} human-sync-gate skill"
-                    if kind == "PREVIOUS"
-                    else f"Upgraded legacy official {scope_label} human-sync-gate skill to non-blocking version"
-                )
-                actions.append(Action("UPDATE", str(skill_dst), detail))
-            elif force_skill:
-                if not dry_run:
-                    _atomic_write_bytes(skill_dst, src_skill_bytes)
-                actions.append(Action("UPDATE", str(skill_dst), f"Overwrote customized {scope_label} human-sync-gate skill (--force)"))
-            else:
-                actions.append(
-                    Action(
-                        "SKIP",
-                        str(skill_dst),
-                        f"Customized {scope_label} human-sync-gate skill differs from official versions (kept untouched; pass --force to overwrite)",
-                    )
-                )
-    elif remove_human_sync:
-        if not skill_exists:
-            actions.append(Action("SKIP", str(skill_dst), f"No {scope_label} human-sync-gate skill installed"))
-        else:
-            kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-            official_skill = kind in ("CURRENT", "PREVIOUS", "LEGACY")
-            if official_skill or force_skill:
-                if not dry_run:
-                    skill_dst.unlink()
-                    if prune_stop_dir is not None:
-                        _prune_empty_dirs(skill_dst.parent, prune_stop_dir)
-                    else:
-                        try:
-                            skill_dst.parent.rmdir()
-                        except OSError:
-                            pass
-                skill_removed = True
-                reason = (
-                    f"Removed official ({kind.lower()}) {scope_label} human-sync-gate skill"
-                    if official_skill
-                    else f"Removed customized {scope_label} human-sync-gate skill (--force)"
-                )
-                actions.append(Action("REMOVE", str(skill_dst), reason))
-            else:
-                actions.append(
-                    Action(
-                        "SKIP",
-                        str(skill_dst),
-                        f"Customized {scope_label} human-sync-gate skill protected (pass --force to remove)",
-                    )
-                )
-    elif skill_exists:
-        kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-        if kind == "PREVIOUS":
-            actions.append(
-                Action(
-                    "PREVIOUS-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    f"Previous official non-blocking {scope_label} human-sync-gate skill is installed; pass --with-human-sync to upgrade or --remove-human-sync to uninstall",
-                )
-            )
-        elif kind == "LEGACY":
-            actions.append(
-                Action(
-                    "LEGACY-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    f"Detected legacy official auto-popup {scope_label} human-sync-gate skill; pass --remove-human-sync to uninstall or --with-human-sync to upgrade to non-blocking version",
-                )
-            )
-        elif kind == "CURRENT":
-            actions.append(
-                Action(
-                    "LEGACY-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    f"{scope_label.capitalize()} human-sync-gate skill is already installed (non-blocking version); pass --remove-human-sync to uninstall if unwanted",
-                )
-            )
-        else:
-            actions.append(
-                Action(
-                    "LEGACY-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    f"Detected customized {scope_label} human-sync-gate skill (untouched; review manually or pass --with-human-sync/--remove-human-sync with --force)",
-                )
-            )
 
-    return actions, skill_removed
+def _refresh_managed_spans(text: str, spans: list[ManagedBlockSpan], block: str) -> str | None:
+    """Replace the first span with `block` and drop the others; None when a single span is already current."""
+    first = spans[0]
+    old_block = text[first.start : first.end_no_eol]
+    if len(spans) == 1 and _normalize_ignoring_date(old_block) == _normalize_ignoring_date(block):
+        return None
+    updated = text
+    for extra_span in reversed(spans[1:]):
+        updated = _remove_block_span(updated, extra_span)
+    return updated[: first.start] + block + updated[first.end_no_eol :]
+
+
+def _preflight_global_specs(
+    home_resolved: Path, specs: list[GlobalToolSpec]
+) -> list[tuple[GlobalToolSpec, Path, Path | None, Path | None, str | None, str | None, list[str]]]:
+    """Validate every target path and strictly decode every file for ALL tools before any write."""
+    validated: list[tuple[GlobalToolSpec, Path, Path | None, Path | None, str | None, str | None, list[str]]] = []
+    for spec in specs:
+        plugin_json_dst: Path | None = None
+        manifest_text: str | None = None
+        nested_manifests_found: list[str] = []
+        if spec.plugin_rel_dir is not None:
+            _validate_rel_path(home_resolved, spec.plugin_rel_dir, boundary_label="home", expect_file=False)
+            plugin_json_dst = _validate_rel_path(
+                home_resolved, spec.plugin_rel_dir / "plugin.json", boundary_label="home", expect_file=True
+            )
+            for rel_nested in ANTIGRAVITY_NESTED_MANIFEST_RELS:
+                nested_manifest_dst = _validate_rel_path(
+                    home_resolved, spec.plugin_rel_dir / rel_nested, boundary_label="home", expect_file=True
+                )
+                if nested_manifest_dst.is_file():
+                    nested_manifests_found.append(rel_nested.as_posix())
+            if plugin_json_dst.is_file():
+                manifest_text = _read_utf8_strict(plugin_json_dst, "Antigravity plugin manifest")
+        rules_dst = _validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True)
+        rules_text = (
+            _read_utf8_strict(rules_dst, f"{spec.display_name} global rule file") if rules_dst.is_file() else None
+        )
+        skill_dst = (
+            _validate_rel_path(home_resolved, spec.skill_rel_path, boundary_label="home", expect_file=True)
+            if spec.skill_rel_path is not None
+            else None
+        )
+        validated.append((spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found))
+    return validated
 
 
 def _resolve_handoff_preflight(
@@ -1003,9 +930,6 @@ def setup_global(
     tools: list[str] | None = None,
     dry_run: bool = False,
     portable: bool = False,
-    with_human_sync: bool = False,
-    remove_human_sync: bool = False,
-    skip_agents: bool = False,
     force: bool = False,
     stamp: str | None = None,
     handoff_dir: str | None = None,
@@ -1014,8 +938,6 @@ def setup_global(
     _effective_handoff_override: tuple[bool, Path | None] | None = None,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
     """Install or update fl-ai-universal globally in detected AI tool directories."""
-    if with_human_sync and remove_human_sync:
-        raise ValueError("--with-human-sync and --remove-human-sync are mutually exclusive.")
     if handoff_dir is not None and clear_handoff_dir:
         raise ValueError("--handoff-dir and --clear-handoff-dir are mutually exclusive.")
 
@@ -1027,94 +949,23 @@ def setup_global(
     agents_src = src / "AGENTS.md"
     if not agents_src.is_file():
         raise FileNotFoundError(f"Source AGENTS.md not found: {agents_src}")
-    skill_src = src / "skills" / "human-sync-gate" / "SKILL.md"
-    if not skill_src.is_file():
-        raise FileNotFoundError(f"Source skill not found: {skill_src}")
 
     template_text = agents_src.read_text(encoding="utf-8")
-    src_skill_bytes = skill_src.read_bytes()
     date_str = stamp or date.today().isoformat()
     source_ref = f"<{REPO_NAME}>" if portable else src.as_posix()
-
-    # Pure skill uninstall never modifies global rules or plugin.json.
-    effective_skip_rules = skip_agents or remove_human_sync
-    force_skill = force and (with_human_sync or remove_human_sync)
-    force_rules = force and not (with_human_sync or remove_human_sync) and not effective_skip_rules
-    skill_only_mode = effective_skip_rules and (with_human_sync or remove_human_sync)
 
     has_handoff_mutation = (handoff_dir is not None or clear_handoff_dir) and _effective_handoff_override is None
     if _effective_handoff_override is not None:
         resolved_handoff = _effective_handoff_override[1]
-    elif not effective_skip_rules or has_handoff_mutation:
-        resolved_handoff = _resolve_handoff_preflight(
-            src,
-            home_resolved,
-            handoff_dir=handoff_dir,
-            clear_handoff_dir=clear_handoff_dir,
-        )
     else:
-        resolved_handoff = None
+        resolved_handoff = _resolve_handoff_preflight(
+            src, home_resolved, handoff_dir=handoff_dir, clear_handoff_dir=clear_handoff_dir
+        )
 
-    selected_specs, skip_actions = _detect_global_tools(
-        home_resolved, tools, for_remove=False, skill_only=skill_only_mode
-    )
+    selected_specs, skip_actions = _detect_global_tools(home_resolved, tools, for_remove=False)
     actions = actions_out if actions_out is not None else []
     actions.extend(skip_actions)
-    if not selected_specs:
-        if has_handoff_mutation:
-            actions.extend(
-                _apply_handoff_config(
-                    home_resolved,
-                    validated_handoff=resolved_handoff,
-                    set_handoff=handoff_dir is not None,
-                    clear_handoff_dir=clear_handoff_dir,
-                    dry_run=dry_run,
-                )
-            )
-        return actions, selected_specs
-
-    # Pre-flight validation + strict UTF-8 decoding across ALL selected tools BEFORE any file write.
-    validated: list[tuple[GlobalToolSpec, Path | None, Path | None, Path | None, str | None, str | None, list[str]]] = []
-    for spec in selected_specs:
-        rules_dst: Path | None = None
-        plugin_json_dst: Path | None = None
-        skill_dst: Path | None = None
-        rules_text: str | None = None
-        manifest_text: str | None = None
-        nested_manifests_found: list[str] = []
-
-        if spec.mode == "antigravity_plugin":
-            assert spec.plugin_rel_dir is not None
-            _validate_rel_path(home_resolved, spec.plugin_rel_dir, boundary_label="home", expect_file=False)
-            plugin_dir = home_resolved / spec.plugin_rel_dir
-            plugin_json_dst = _validate_rel_path(
-                home_resolved, spec.plugin_rel_dir / "plugin.json", boundary_label="home", expect_file=True
-            )
-            for rel_nested in ANTIGRAVITY_NESTED_MANIFEST_RELS:
-                nested_manifest_dst = _validate_rel_path(
-                    home_resolved,
-                    spec.plugin_rel_dir / rel_nested,
-                    boundary_label="home",
-                    expect_file=True,
-                )
-                if nested_manifest_dst.is_file():
-                    nested_manifests_found.append(rel_nested.as_posix())
-            if not effective_skip_rules or plugin_dir.exists():
-                rules_dst = _validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True)
-            if plugin_json_dst.is_file():
-                manifest_text = _read_utf8_strict(plugin_json_dst, "Antigravity plugin manifest")
-            if rules_dst is not None and rules_dst.is_file():
-                rules_text = _read_utf8_strict(rules_dst, "Antigravity global rules file")
-        else:
-            if not effective_skip_rules:
-                rules_dst = _validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True)
-                if rules_dst.is_file():
-                    rules_text = _read_utf8_strict(rules_dst, f"{spec.display_name} global rule file")
-
-        if spec.skill_rel_path is not None:
-            skill_dst = _validate_rel_path(home_resolved, spec.skill_rel_path, boundary_label="home", expect_file=True)
-
-        validated.append((spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found))
+    validated = _preflight_global_specs(home_resolved, selected_specs)
 
     if has_handoff_mutation:
         actions.extend(
@@ -1126,6 +977,8 @@ def setup_global(
                 dry_run=dry_run,
             )
         )
+    if not validated:
+        return actions, selected_specs
 
     handoff_rule_ref = None if (portable or resolved_handoff is None) else resolved_handoff.as_posix()
     plugin_json_content = build_antigravity_plugin_json()
@@ -1143,8 +996,7 @@ def setup_global(
             ownership = _inspect_antigravity_plugin(
                 plugin_dir, rules_text, manifest_text, nested_manifest_exists=bool(nested_manifests_found)
             )
-
-            if ownership == "UNMANAGED_CONFLICT":
+            if ownership == "UNMANAGED_CONFLICT" and (nested_manifests_found or not force):
                 conflict_files = list(nested_manifests_found) + [
                     name
                     for name, present in (
@@ -1153,264 +1005,129 @@ def setup_global(
                     )
                     if present
                 ]
-                if nested_manifests_found:
-                    actions.append(
-                        Action(
-                            "SKIP",
-                            str(plugin_dir),
-                            f"Existing Antigravity plugin 'fl-ai-universal' uses nested manifest (protected even under --force; preserved {', '.join(conflict_files)})",
-                        )
-                    )
-                    continue
-                if not effective_skip_rules and not force_rules:
-                    actions.append(
-                        Action(
-                            "SKIP",
-                            str(plugin_dir),
-                            f"Existing Antigravity plugin 'fl-ai-universal' is unmanaged (preserved {', '.join(conflict_files)}; pass --force to overwrite)",
-                        )
-                    )
-                    continue
-                if effective_skip_rules and not force_skill:
-                    actions.append(
-                        Action(
-                            "SKIP",
-                            str(skill_dst or plugin_dir),
-                            "Skipped skill operation inside unmanaged Antigravity plugin directory (pass --force to override)",
-                        )
-                    )
-                    continue
-
-            # Ensure plugin.json exists whenever installing rules OR opt-in skill (Antigravity requires manifest to load skills),
-            # but never overwrite an unmanaged plugin's manifest during a skill-only --force operation.
-            need_manifest = (not effective_skip_rules) or (with_human_sync and ownership != "UNMANAGED_CONFLICT")
-            if need_manifest:
-                if manifest_text is None:
-                    if not dry_run:
-                        _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
-                    actions.append(Action("CREATE", str(plugin_json_dst), "Created Antigravity global plugin manifest"))
-                elif manifest_text.replace("\r\n", "\n") == plugin_json_content:
-                    if not effective_skip_rules:
-                        actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest already up-to-date"))
-                else:
-                    if not dry_run:
-                        _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
-                    actions.append(Action("UPDATE", str(plugin_json_dst), "Updated Antigravity global plugin manifest"))
-
-            if not effective_skip_rules:
-                assert rules_dst is not None
-                if rules_text is None:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
-                    actions.append(
-                        Action("CREATE", str(rules_dst), f"Installed Antigravity global universal rules (source ref: {source_ref})")
-                    )
-                elif _normalize_ignoring_date(rules_text) == _normalize_ignoring_date(plugin_rules_content):
-                    actions.append(Action("SKIP", str(rules_dst), "Antigravity global universal rules already up-to-date"))
-                else:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
-                    actions.append(Action("UPDATE", str(rules_dst), "Updated Antigravity global universal rules"))
-
-            if skill_dst is not None:
-                skill_actions, _ = _sync_skill_file(
-                    skill_dst,
-                    src_skill_bytes,
-                    scope_label="global (Antigravity)",
-                    dry_run=dry_run,
-                    with_human_sync=with_human_sync,
-                    remove_human_sync=remove_human_sync,
-                    force_skill=force_skill,
-                    prune_stop_dir=plugin_dir,
+                reason = (
+                    "uses nested manifest (protected even under --force"
+                    if nested_manifests_found
+                    else "is unmanaged (pass --force to overwrite"
                 )
-                actions.extend(skill_actions)
-        else:
-            # Shared user-level rule file (~/.codex/AGENTS.md, ~/.claude/CLAUDE.md, ~/.gemini/GEMINI.md)
-            if not effective_skip_rules:
-                assert rules_dst is not None
-                if rules_text is None:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
-                    actions.append(
-                        Action(
-                            "CREATE",
-                            str(rules_dst),
-                            f"Created {spec.display_name} global rule file with managed {REPO_NAME} block",
-                        )
-                    )
-                else:
-                    spans, parse_err = _parse_managed_blocks(rules_text)
-                    if parse_err is not None:
-                        actions.append(
-                            Action(
-                                "SKIP",
-                                str(rules_dst),
-                                f"Skipped {spec.display_name} global rules to protect user content: {parse_err}",
-                            )
-                        )
-                    else:
-                        global_spans = [s for s in spans if s.is_global]
-                        if len(global_spans) == 1:
-                            span = global_spans[0]
-                            old_block = rules_text[span.start : span.end_no_eol]
-                            if _normalize_ignoring_date(old_block) == _normalize_ignoring_date(managed_block):
-                                actions.append(
-                                    Action(
-                                        "SKIP",
-                                        str(rules_dst),
-                                        f"{spec.display_name} global {REPO_NAME} block already up-to-date",
-                                    )
-                                )
-                            else:
-                                updated = rules_text[: span.start] + managed_block + rules_text[span.end_no_eol :]
-                                if not dry_run:
-                                    _atomic_write_bytes(rules_dst, updated.encode("utf-8"))
-                                actions.append(
-                                    Action(
-                                        "UPDATE",
-                                        str(rules_dst),
-                                        f"Updated {spec.display_name} global {REPO_NAME} block in place (preserved all surrounding bytes)",
-                                    )
-                                )
-                        elif len(global_spans) > 1:
-                            # Consolidate duplicate historical global blocks cleanly without touching user lines.
-                            updated = rules_text
-                            for extra_span in reversed(global_spans[1:]):
-                                updated = _remove_block_span(updated, extra_span)
-                            first = global_spans[0]
-                            updated = updated[: first.start] + managed_block + updated[first.end_no_eol :]
-                            if not dry_run:
-                                _atomic_write_bytes(rules_dst, updated.encode("utf-8"))
-                            actions.append(
-                                Action(
-                                    "UPDATE",
-                                    str(rules_dst),
-                                    f"Consolidated {len(global_spans)} {REPO_NAME} global blocks into one up-to-date block",
-                                )
-                            )
-                        elif rules_text.strip() == "":
-                            if not dry_run:
-                                _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
-                            actions.append(
-                                Action(
-                                    "APPEND",
-                                    str(rules_dst),
-                                    f"Added managed {REPO_NAME} global block to empty {spec.display_name} rule file",
-                                )
-                            )
-                        else:
-                            # Always append one matching separator EOL when the file already ends with EOL,
-                            # so uninstall can strip that exact separator without deleting user trailing blank lines.
-                            if rules_text.endswith("\r\n"):
-                                sep = "\r\n"
-                            elif rules_text.endswith("\n"):
-                                sep = "\n"
-                            else:
-                                sep = "\r\n\r\n" if "\r\n" in rules_text else "\n\n"
-                            updated = f"{rules_text}{sep}{managed_block}\n"
-                            if not dry_run:
-                                _atomic_write_bytes(rules_dst, updated.encode("utf-8"))
-                            actions.append(
-                                Action(
-                                    "APPEND",
-                                    str(rules_dst),
-                                    f"Preserved existing {spec.display_name} global rules and appended managed {REPO_NAME} block ({date_str})",
-                                )
-                            )
-
-            if skill_dst is not None:
-                skill_actions, _ = _sync_skill_file(
-                    skill_dst,
-                    src_skill_bytes,
-                    scope_label=f"global ({spec.display_name})",
-                    dry_run=dry_run,
-                    with_human_sync=with_human_sync,
-                    remove_human_sync=remove_human_sync,
-                    force_skill=force_skill,
-                    prune_stop_dir=home_resolved / spec.detect_rel_dir,
-                )
-                actions.extend(skill_actions)
-            elif with_human_sync or remove_human_sync:
                 actions.append(
                     Action(
                         "SKIP",
-                        str(home_resolved / spec.detect_rel_dir),
-                        f"{spec.display_name} does not use global SKILL.md folders (skipped skill step)",
+                        str(plugin_dir),
+                        f"Existing Antigravity plugin 'fl-ai-universal' {reason}; preserved {', '.join(conflict_files)})",
                     )
                 )
+                continue
+
+            if manifest_text is None:
+                if not dry_run:
+                    _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
+                actions.append(Action("CREATE", str(plugin_json_dst), "Created Antigravity global plugin manifest"))
+            elif manifest_text.replace("\r\n", "\n") == plugin_json_content:
+                actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest already up-to-date"))
+            else:
+                if not dry_run:
+                    _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
+                actions.append(Action("UPDATE", str(plugin_json_dst), "Updated Antigravity global plugin manifest"))
+
+            if rules_text is None:
+                if not dry_run:
+                    _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
+                actions.append(
+                    Action("CREATE", str(rules_dst), f"Installed Antigravity global universal rules (source ref: {source_ref})")
+                )
+            elif _normalize_ignoring_date(rules_text) == _normalize_ignoring_date(plugin_rules_content):
+                actions.append(Action("SKIP", str(rules_dst), "Antigravity global universal rules already up-to-date"))
+            else:
+                if not dry_run:
+                    _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
+                actions.append(Action("UPDATE", str(rules_dst), "Updated Antigravity global universal rules"))
+        else:
+            # Shared user-level rule file (~/.codex/AGENTS.md, ~/.claude/CLAUDE.md, ~/.gemini/GEMINI.md)
+            if rules_text is None:
+                if not dry_run:
+                    _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
+                actions.append(
+                    Action("CREATE", str(rules_dst), f"Created {spec.display_name} global rule file with managed {REPO_NAME} block")
+                )
+            else:
+                spans, parse_err = _parse_managed_blocks(rules_text)
+                global_spans = [s for s in spans if s.is_global]
+                if parse_err is not None:
+                    actions.append(
+                        Action("SKIP", str(rules_dst), f"Skipped {spec.display_name} global rules to protect user content: {parse_err}")
+                    )
+                elif global_spans:
+                    updated = _refresh_managed_spans(rules_text, global_spans, managed_block)
+                    if updated is None:
+                        actions.append(
+                            Action("SKIP", str(rules_dst), f"{spec.display_name} global {REPO_NAME} block already up-to-date")
+                        )
+                    else:
+                        if not dry_run:
+                            _atomic_write_bytes(rules_dst, updated.encode("utf-8"))
+                        detail = (
+                            f"Consolidated {len(global_spans)} {REPO_NAME} global blocks into one up-to-date block"
+                            if len(global_spans) > 1
+                            else f"Updated {spec.display_name} global {REPO_NAME} block in place (preserved all surrounding bytes)"
+                        )
+                        actions.append(Action("UPDATE", str(rules_dst), detail))
+                elif rules_text.strip() == "":
+                    if not dry_run:
+                        _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
+                    actions.append(
+                        Action("APPEND", str(rules_dst), f"Added managed {REPO_NAME} global block to empty {spec.display_name} rule file")
+                    )
+                else:
+                    # Always append one matching separator EOL when the file already ends with EOL,
+                    # so uninstall can strip that exact separator without deleting user trailing blank lines.
+                    if rules_text.endswith("\r\n"):
+                        sep = "\r\n"
+                    elif rules_text.endswith("\n"):
+                        sep = "\n"
+                    else:
+                        sep = "\r\n\r\n" if "\r\n" in rules_text else "\n\n"
+                    if not dry_run:
+                        _atomic_write_bytes(rules_dst, f"{rules_text}{sep}{managed_block}\n".encode("utf-8"))
+                    actions.append(
+                        Action(
+                            "APPEND",
+                            str(rules_dst),
+                            f"Preserved existing {spec.display_name} global rules and appended managed {REPO_NAME} block ({date_str})",
+                        )
+                    )
+
+        # Retired skill: report only. Deletion is reserved for the explicit --remove-global entry point.
+        if skill_dst is not None and skill_dst.is_file():
+            actions.append(
+                Action(
+                    "RETIRED-FOUND",
+                    str(skill_dst),
+                    "human-sync-gate skill is retired and kept; to drop only the skill, review and delete the listed file manually "
+                    "(--remove-global uninstalls the whole global setup, not just the skill)",
+                )
+            )
 
     return actions, selected_specs
 
 
 def remove_global(
-    source_root: Path,
     home_dir: Path,
     *,
     tools: list[str] | None = None,
     dry_run: bool = False,
-    force: bool = False,
     actions_out: list[Action] | None = None,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
-    """Cleanly remove global fl-ai-universal rules, Antigravity plugin, and official global skills."""
-    src = source_root.resolve()
+    """Cleanly remove global fl-ai-universal rules, the Antigravity plugin, and retired official skills."""
     home_resolved = home_dir.resolve()
     if not home_resolved.is_dir():
         raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
-
-    skill_src = src / "skills" / "human-sync-gate" / "SKILL.md"
-    if not skill_src.is_file():
-        raise FileNotFoundError(f"Source skill not found: {skill_src}")
-    src_skill_bytes = skill_src.read_bytes()
 
     selected_specs, skip_actions = _detect_global_tools(home_resolved, tools, for_remove=True)
     actions = actions_out if actions_out is not None else []
     actions.extend(skip_actions)
     handoff_cfg_path = get_handoff_config_path(home_resolved) if tools is None else None
-    if not selected_specs:
-        if handoff_cfg_path is not None and handoff_cfg_path.is_file():
-            cfg_path, op = clear_handoff_config(home_resolved, dry_run=dry_run)
-            if op == "REMOVE":
-                actions.append(
-                    Action(
-                        "REMOVE",
-                        str(cfg_path),
-                        "Removed machine-local handoff directory config (preserved any existing handoff files)",
-                    )
-                )
-        return actions, selected_specs
-
-    # Pre-flight validation + strict UTF-8 decoding across ALL selected tools BEFORE any file mutation.
-    validated: list[tuple[GlobalToolSpec, Path, Path | None, Path | None, str | None, str | None, list[str]]] = []
-    for spec in selected_specs:
-        rules_dst = _validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True)
-        plugin_json_dst: Path | None = None
-        manifest_text: str | None = None
-        nested_manifests_found: list[str] = []
-        if spec.plugin_rel_dir is not None:
-            _validate_rel_path(home_resolved, spec.plugin_rel_dir, boundary_label="home", expect_file=False)
-            plugin_json_dst = _validate_rel_path(
-                home_resolved, spec.plugin_rel_dir / "plugin.json", boundary_label="home", expect_file=True
-            )
-            for rel_nested in ANTIGRAVITY_NESTED_MANIFEST_RELS:
-                nested_manifest_dst = _validate_rel_path(
-                    home_resolved,
-                    spec.plugin_rel_dir / rel_nested,
-                    boundary_label="home",
-                    expect_file=True,
-                )
-                if nested_manifest_dst.is_file():
-                    nested_manifests_found.append(rel_nested.as_posix())
-            if plugin_json_dst.is_file():
-                manifest_text = _read_utf8_strict(plugin_json_dst, "Antigravity plugin manifest")
-        rules_text = (
-            _read_utf8_strict(rules_dst, f"{spec.display_name} global rule file")
-            if rules_dst.is_file()
-            else None
-        )
-        skill_dst: Path | None = None
-        if spec.skill_rel_path is not None:
-            skill_dst = _validate_rel_path(home_resolved, spec.skill_rel_path, boundary_label="home", expect_file=True)
-        validated.append((spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found))
+    validated = _preflight_global_specs(home_resolved, selected_specs)
 
     for spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found in validated:
         if spec.mode == "antigravity_plugin":
@@ -1438,23 +1155,16 @@ def remove_global(
                     Action(
                         "SKIP",
                         str(plugin_dir),
-                        f"Antigravity plugin 'fl-ai-universal' is unmanaged (protected even under --force; preserved {', '.join(conflict_files)})",
+                        f"Antigravity plugin 'fl-ai-universal' is unmanaged (protected; preserved {', '.join(conflict_files)})",
                     )
                 )
                 continue
 
             removed_paths: set[str] = set()
             removed_raw_paths: list[Path] = []
-            if skill_dst is not None and skill_dst.is_file():
-                skill_actions, skill_was_removed = _sync_skill_file(
-                    skill_dst,
-                    src_skill_bytes,
-                    scope_label="global (Antigravity)",
-                    dry_run=dry_run,
-                    with_human_sync=False,
-                    remove_human_sync=True,
-                    force_skill=force,
-                    prune_stop_dir=plugin_dir,
+            if skill_dst is not None:
+                skill_actions, skill_was_removed = _remove_retired_skill(
+                    skill_dst, scope_label="global (Antigravity)", dry_run=dry_run, prune_stop_dir=plugin_dir
                 )
                 actions.extend(skill_actions)
                 if skill_was_removed:
@@ -1505,61 +1215,54 @@ def remove_global(
                             "Kept plugin directory because extra user files or directories remain inside it",
                         )
                     )
-        else:
-            if rules_text is None:
-                actions.append(Action("SKIP", str(rules_dst), f"No {spec.display_name} global rule file present"))
-            else:
-                cleaned, removed_count, parse_err = _strip_managed_block(rules_text, require_global_scope=True)
-                if parse_err is not None:
-                    actions.append(
-                        Action(
-                            "SKIP",
-                            str(rules_dst),
-                            f"Skipped {spec.display_name} global rules to protect user content: {parse_err}",
-                        )
-                    )
-                elif removed_count == 0:
-                    actions.append(
-                        Action(
-                            "SKIP",
-                            str(rules_dst),
-                            f"No managed global {REPO_NAME} block found in {spec.display_name} global rules (untouched)",
-                        )
-                    )
-                elif cleaned == "":
-                    if not dry_run:
-                        rules_dst.unlink()
-                    actions.append(
-                        Action(
-                            "REMOVE",
-                            str(rules_dst),
-                            f"Removed {spec.display_name} global rule file (contained only managed {REPO_NAME} block)",
-                        )
-                    )
-                else:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, cleaned.encode("utf-8"))
-                    suffix = f" ({removed_count} blocks)" if removed_count > 1 else ""
-                    actions.append(
-                        Action(
-                            "UPDATE",
-                            str(rules_dst),
-                            f"Removed managed {REPO_NAME} block{suffix} from {spec.display_name} global rules (preserved all user content)",
-                        )
-                    )
+            continue
 
-            if skill_dst is not None and skill_dst.is_file():
-                skill_actions, _ = _sync_skill_file(
-                    skill_dst,
-                    src_skill_bytes,
-                    scope_label=f"global ({spec.display_name})",
-                    dry_run=dry_run,
-                    with_human_sync=False,
-                    remove_human_sync=True,
-                    force_skill=force,
-                    prune_stop_dir=home_resolved / spec.detect_rel_dir,
+        if rules_text is None:
+            actions.append(Action("SKIP", str(rules_dst), f"No {spec.display_name} global rule file present"))
+        else:
+            cleaned, removed_count, parse_err = _strip_managed_block(rules_text, require_global_scope=True)
+            if parse_err is not None:
+                actions.append(
+                    Action("SKIP", str(rules_dst), f"Skipped {spec.display_name} global rules to protect user content: {parse_err}")
                 )
-                actions.extend(skill_actions)
+            elif removed_count == 0:
+                actions.append(
+                    Action(
+                        "SKIP",
+                        str(rules_dst),
+                        f"No managed global {REPO_NAME} block found in {spec.display_name} global rules (untouched)",
+                    )
+                )
+            elif cleaned == "":
+                if not dry_run:
+                    rules_dst.unlink()
+                actions.append(
+                    Action(
+                        "REMOVE",
+                        str(rules_dst),
+                        f"Removed {spec.display_name} global rule file (contained only managed {REPO_NAME} block)",
+                    )
+                )
+            else:
+                if not dry_run:
+                    _atomic_write_bytes(rules_dst, cleaned.encode("utf-8"))
+                suffix = f" ({removed_count} blocks)" if removed_count > 1 else ""
+                actions.append(
+                    Action(
+                        "UPDATE",
+                        str(rules_dst),
+                        f"Removed managed {REPO_NAME} block{suffix} from {spec.display_name} global rules (preserved all user content)",
+                    )
+                )
+
+        if skill_dst is not None:
+            skill_actions, _ = _remove_retired_skill(
+                skill_dst,
+                scope_label=f"global ({spec.display_name})",
+                dry_run=dry_run,
+                prune_stop_dir=home_resolved / spec.detect_rel_dir,
+            )
+            actions.extend(skill_actions)
 
     if handoff_cfg_path is not None and handoff_cfg_path.is_file():
         cfg_path, op = clear_handoff_config(home_resolved, dry_run=dry_run)
@@ -1614,7 +1317,7 @@ def format_global_hints(
 
     if is_remove:
         if dry_run:
-            hints.append("[GLOBAL-TIP] 确认后去掉 --dry-run 执行，即可干净卸载全局规则与官方全局小助手（不会伤及用户原有规则）。")
+            hints.append("[GLOBAL-TIP] 确认后去掉 --dry-run 执行，即可干净卸载全局规则（含已停用小助手的官方副本，不会伤及用户原有规则）。")
         else:
             hints.append("[GLOBAL-TIP] 已完成全局卸载；如需改回按需模式，仅在需要的项目里执行 --target 即可。")
     else:
@@ -1633,10 +1336,7 @@ def format_global_hints(
                 "下次对话自动生效，也可在 Antigravity 插件列表中随时开关，或执行 --remove-global 一键彻底卸载。"
             )
         if dry_run:
-            hints.append(
-                "[GLOBAL-TIP] 全局模式默认只装 6 条极简底线（不装小助手）；如需顺手在全局注册防黑盒复习小助手请加 --with-human-sync，"
-                "日后随时可用 --remove-global 一键干净卸载。"
-            )
+            hints.append("[GLOBAL-TIP] 确认后去掉 --dry-run 执行；日后随时可用 --remove-global 一键干净卸载。")
     return hints
 
 
@@ -1646,7 +1346,6 @@ def format_handoff_hints(
     handoff_dir_arg: str | None = None,
     clear_handoff_dir: bool = False,
     is_remove_global: bool = False,
-    is_skill_uninstall: bool = False,
     dry_run: bool = False,
     actions: list[Action] | None = None,
     synced_specs: list[GlobalToolSpec] | None = None,
@@ -1663,9 +1362,6 @@ def format_handoff_hints(
             hints.append(
                 f"[HANDOFF=REMOVE] 本机跨模型交接目录配置{verb}（绝不删除你原有的交接文件夹与历史文档）。"
             )
-        return hints
-
-    if is_skill_uninstall:
         return hints
 
     if synced_specs:
@@ -1728,18 +1424,6 @@ def _normalize_ignoring_date(text: str) -> str:
     return DATE_STRIP_RE.sub("YYYY-MM-DD", text.replace("\r\n", "\n").strip())
 
 
-def _classify_existing_skill(skill_dst: Path, current_src_bytes: bytes) -> str:
-    """Return 'CURRENT' | 'PREVIOUS' | 'LEGACY' | 'CUSTOM' based on LF-normalized SHA-256."""
-    dst_hash = _lf_sha256(skill_dst.read_bytes())
-    if dst_hash == _lf_sha256(current_src_bytes):
-        return "CURRENT"
-    if dst_hash in KNOWN_PREVIOUS_SKILL_HASHES:
-        return "PREVIOUS"
-    if dst_hash in KNOWN_LEGACY_SKILL_HASHES:
-        return "LEGACY"
-    return "CUSTOM"
-
-
 def setup_project(
     source_root: Path,
     target_root: Path,
@@ -1747,9 +1431,6 @@ def setup_project(
     dry_run: bool = False,
     portable: bool = False,
     exclude_local_git: bool = False,
-    with_human_sync: bool = False,
-    remove_human_sync: bool = False,
-    skip_agents: bool = False,
     force: bool = False,
     stamp: str | None = None,
     probe: GitProbeResult | None = None,
@@ -1757,8 +1438,6 @@ def setup_project(
     clear_handoff_dir: bool = False,
     home_dir: Path | None = None,
 ) -> tuple[list[Action], GitProbeResult]:
-    if with_human_sync and remove_human_sync:
-        raise ValueError("--with-human-sync and --remove-human-sync are mutually exclusive.")
     if handoff_dir is not None and clear_handoff_dir:
         raise ValueError("--handoff-dir and --clear-handoff-dir are mutually exclusive.")
 
@@ -1791,28 +1470,8 @@ def setup_project(
             target_repo_root=dst,
         )
 
-    # --remove-human-sync is a pure skill uninstall: never create/append/update/inspect AGENTS.md.
-    effective_skip_agents = skip_agents or remove_human_sync
-
-    # Pre-flight project-boundary validation before any read/write/unlink side effects.
-    if not effective_skip_agents:
-        agents_dst = _validate_project_rel_path(dst, Path("AGENTS.md"), expect_file=True)
-    else:
-        agents_dst = dst / "AGENTS.md"
-
-    skill_boundary_error: str | None = None
-    try:
-        skill_dst = _validate_project_rel_path(dst, SKILL_REL_DIR / "SKILL.md", expect_file=True)
-    except ValueError as exc:
-        if with_human_sync or remove_human_sync:
-            raise
-        skill_dst = dst / SKILL_REL_DIR / "SKILL.md"
-        skill_boundary_error = str(exc)
-
-    # Scope --force strictly to the explicitly selected operation so forcing a skill action
-    # never overwrites a customized AGENTS.md (and vice versa).
-    force_skill = force and (with_human_sync or remove_human_sync)
-    force_agents = force and not (with_human_sync or remove_human_sync) and not effective_skip_agents
+    # Pre-flight project-boundary validation before any read/write side effects.
+    agents_dst = _validate_project_rel_path(dst, Path("AGENTS.md"), expect_file=True)
 
     git_probe = probe if probe is not None else probe_git_repo(dst)
     is_repo_root = (
@@ -1821,196 +1480,95 @@ def setup_project(
         and _norm_path(git_probe.repo_root) == _norm_path(dst)
     )
 
-    agents_existed_before = False if effective_skip_agents else agents_dst.is_file()
+    agents_existed_before = agents_dst.is_file()
 
     # 1. AGENTS.md (create if missing; append/update delimited block; full copies skip unless --force)
-    if not effective_skip_agents:
-        agents_src = src / "AGENTS.md"
-        if not agents_src.is_file():
-            raise FileNotFoundError(f"Source AGENTS.md not found: {agents_src}")
-        template_text = agents_src.read_text(encoding="utf-8")
+    agents_src = src / "AGENTS.md"
+    if not agents_src.is_file():
+        raise FileNotFoundError(f"Source AGENTS.md not found: {agents_src}")
+    template_text = agents_src.read_text(encoding="utf-8")
 
-        if not agents_existed_before:
-            new_content = build_full_agents_content(template_text, source_ref, date_str)
-            if not dry_run:
-                _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
-            actions.append(
-                Action("CREATE", str(agents_dst), f"Copied universal AGENTS.md (source ref: {source_ref})")
-            )
-        else:
-            # Read raw bytes / UTF-8 without newline translation so mixed LF/CRLF outside managed edits stay exact.
-            existing = agents_dst.read_bytes().decode("utf-8")
-            if FULL_MARKER_PREFIX in existing:
-                if force_agents:
-                    new_content = build_full_agents_content(template_text, source_ref, date_str)
-                    if _normalize_ignoring_date(existing) != _normalize_ignoring_date(new_content):
-                        if not dry_run:
-                            _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
-                        actions.append(Action("UPDATE", str(agents_dst), "Refreshed full fl-ai-universal AGENTS.md (--force)"))
-                    else:
-                        actions.append(Action("SKIP", str(agents_dst), "Already initialized from fl-ai-universal"))
+    if not agents_existed_before:
+        new_content = build_full_agents_content(template_text, source_ref, date_str)
+        if not dry_run:
+            _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
+        actions.append(
+            Action("CREATE", str(agents_dst), f"Copied universal AGENTS.md (source ref: {source_ref})")
+        )
+    else:
+        # Read raw bytes / UTF-8 without newline translation so mixed LF/CRLF outside managed edits stay exact.
+        existing = agents_dst.read_bytes().decode("utf-8")
+        if FULL_MARKER_PREFIX in existing:
+            if force:
+                new_content = build_full_agents_content(template_text, source_ref, date_str)
+                if _normalize_ignoring_date(existing) != _normalize_ignoring_date(new_content):
+                    if not dry_run:
+                        _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
+                    actions.append(Action("UPDATE", str(agents_dst), "Refreshed full fl-ai-universal AGENTS.md (--force)"))
                 else:
                     actions.append(Action("SKIP", str(agents_dst), "Already initialized from fl-ai-universal"))
             else:
-                proj_spans, proj_parse_err = _parse_managed_blocks(existing)
-                if proj_parse_err is not None:
-                    actions.append(
-                        Action(
-                            "SKIP",
-                            str(agents_dst),
-                            f"Skipped AGENTS.md to protect user content: {proj_parse_err}",
-                        )
+                actions.append(Action("SKIP", str(agents_dst), "Already initialized from fl-ai-universal"))
+        else:
+            proj_spans, proj_parse_err = _parse_managed_blocks(existing)
+            if proj_parse_err is not None:
+                actions.append(
+                    Action(
+                        "SKIP",
+                        str(agents_dst),
+                        f"Skipped AGENTS.md to protect user content: {proj_parse_err}",
                     )
-                elif proj_spans:
-                    block = build_append_agents_block(source_ref, date_str)
-                    span = proj_spans[0]
-                    old_block = existing[span.start : span.end_no_eol]
-                    if len(proj_spans) == 1 and _normalize_ignoring_date(old_block) == _normalize_ignoring_date(block):
-                        actions.append(Action("SKIP", str(agents_dst), "Existing fl-ai-universal appended block is up-to-date"))
-                    else:
-                        updated = existing
-                        for extra_span in reversed(proj_spans[1:]):
-                            updated = _remove_block_span(updated, extra_span)
-                        updated = updated[: span.start] + block + updated[span.end_no_eol :]
-                        if not dry_run:
-                            _atomic_write_bytes(agents_dst, updated.encode("utf-8"))
-                        actions.append(
-                            Action(
-                                "UPDATE",
-                                str(agents_dst),
-                                "Updated managed fl-ai-universal block in place (preserved all surrounding bytes)",
-                            )
-                        )
+                )
+            elif proj_spans:
+                updated = _refresh_managed_spans(existing, proj_spans, build_append_agents_block(source_ref, date_str))
+                if updated is None:
+                    actions.append(Action("SKIP", str(agents_dst), "Existing fl-ai-universal appended block is up-to-date"))
                 else:
-                    block = build_append_agents_block(source_ref, date_str)
-                    if existing == "" or existing.endswith("\n\n") or existing.endswith("\r\n\r\n"):
-                        sep = ""
-                    elif existing.endswith("\r\n"):
-                        sep = "\r\n"
-                    elif existing.endswith("\n"):
-                        sep = "\n"
-                    else:
-                        sep = "\r\n\r\n" if "\r\n" in existing else "\n\n"
-                    updated = f"{existing}{sep}{block}\n"
                     if not dry_run:
                         _atomic_write_bytes(agents_dst, updated.encode("utf-8"))
                     actions.append(
                         Action(
-                            "APPEND",
+                            "UPDATE",
                             str(agents_dst),
-                            f"Preserved existing AGENTS.md and appended dated {REPO_NAME} section ({date_str})",
+                            "Updated managed fl-ai-universal block in place (preserved all surrounding bytes)",
                         )
                     )
-
-    # 2. Optional project-local Skill (.agents/skills/human-sync-gate/SKILL.md)
-    skill_src = src / "skills" / "human-sync-gate" / "SKILL.md"
-    if not skill_src.is_file():
-        raise FileNotFoundError(f"Source skill not found: {skill_src}")
-    src_skill_bytes = skill_src.read_bytes()
-    skill_exists = False if skill_boundary_error is not None else skill_dst.is_file()
-    skill_removed = False
-
-    if skill_boundary_error is not None:
-        actions.append(Action("SKIP", str(skill_dst), f"Skipped skill inspection: {skill_boundary_error}"))
-    elif with_human_sync:
-        if not skill_exists:
-            if not dry_run:
-                _atomic_write_bytes(skill_dst, src_skill_bytes)
-            actions.append(
-                Action("CREATE", str(skill_dst), "Installed opt-in project-local human-sync-gate skill (non-blocking)")
-            )
-        else:
-            kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-            if kind == "CURRENT":
-                actions.append(Action("SKIP", str(skill_dst), "Project-local human-sync-gate skill already up-to-date"))
-            elif kind in ("PREVIOUS", "LEGACY"):
-                if not dry_run:
-                    _atomic_write_bytes(skill_dst, src_skill_bytes)
-                detail = (
-                    "Upgraded previous official non-blocking project-local human-sync-gate skill"
-                    if kind == "PREVIOUS"
-                    else "Upgraded legacy official human-sync-gate skill to non-blocking version"
-                )
-                actions.append(Action("UPDATE", str(skill_dst), detail))
-            elif force_skill:
-                if not dry_run:
-                    _atomic_write_bytes(skill_dst, src_skill_bytes)
-                actions.append(Action("UPDATE", str(skill_dst), "Overwrote customized human-sync-gate skill (--force)"))
             else:
+                block = build_append_agents_block(source_ref, date_str)
+                if existing == "" or existing.endswith("\n\n") or existing.endswith("\r\n\r\n"):
+                    sep = ""
+                elif existing.endswith("\r\n"):
+                    sep = "\r\n"
+                elif existing.endswith("\n"):
+                    sep = "\n"
+                else:
+                    sep = "\r\n\r\n" if "\r\n" in existing else "\n\n"
+                updated = f"{existing}{sep}{block}\n"
+                if not dry_run:
+                    _atomic_write_bytes(agents_dst, updated.encode("utf-8"))
                 actions.append(
                     Action(
-                        "SKIP",
-                        str(skill_dst),
-                        "Customized human-sync-gate skill differs from official versions (kept untouched; pass --force to overwrite)",
+                        "APPEND",
+                        str(agents_dst),
+                        f"Preserved existing AGENTS.md and appended dated {REPO_NAME} section ({date_str})",
                     )
                 )
-    elif remove_human_sync:
-        if not skill_exists:
-            actions.append(Action("SKIP", str(skill_dst), "No project-local human-sync-gate skill installed"))
-        else:
-            kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-            official_skill = kind in ("CURRENT", "PREVIOUS", "LEGACY")
-            if official_skill or force_skill:
-                if not dry_run:
-                    skill_dst.unlink()
-                    try:
-                        skill_dst.parent.rmdir()
-                    except OSError:
-                        pass
-                skill_removed = True
-                reason = (
-                    f"Removed official ({kind.lower()}) human-sync-gate skill from target project"
-                    if official_skill
-                    else "Removed customized human-sync-gate skill (--force)"
-                )
-                actions.append(Action("REMOVE", str(skill_dst), reason))
-            else:
-                actions.append(
-                    Action(
-                        "SKIP",
-                        str(skill_dst),
-                        "Customized human-sync-gate skill protected (pass --force to remove)",
-                    )
-                )
-    elif skill_exists:
-        # Default run does not install/delete skills, but transparently surfaces any installed legacy/existing skill.
-        kind = _classify_existing_skill(skill_dst, src_skill_bytes)
-        if kind == "PREVIOUS":
-            actions.append(
-                Action(
-                    "PREVIOUS-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    "Previous official non-blocking project-local human-sync-gate skill is installed; pass --with-human-sync to upgrade or --remove-human-sync to uninstall",
-                )
+
+    # 2. Retired human-sync-gate skill: report only; project copies are removed manually.
+    try:
+        retired_skill = _validate_project_rel_path(dst, RETIRED_SKILL_PROJECT_REL)
+    except ValueError:
+        retired_skill = None
+    if retired_skill is not None and retired_skill.is_file():
+        actions.append(
+            Action(
+                "RETIRED-FOUND",
+                str(retired_skill),
+                "human-sync-gate is no longer distributed, but this copy may still be loaded by your client; "
+                "the new AGENTS.md rule 4 covers the plan recap, so check the rules this project actually uses. "
+                "To drop only the skill, keep any custom edits, then remove the listed SKILL.md manually",
             )
-        elif kind == "LEGACY":
-            actions.append(
-                Action(
-                    "LEGACY-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    "Detected legacy official auto-popup human-sync-gate skill; pass --remove-human-sync to uninstall or --with-human-sync to upgrade to non-blocking version",
-                )
-            )
-        elif kind == "CURRENT":
-            actions.append(
-                Action(
-                    "LEGACY-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    "Project-local human-sync-gate skill is already installed (non-blocking version); pass --remove-human-sync to uninstall if unwanted",
-                )
-            )
-        else:
-            actions.append(
-                Action(
-                    "LEGACY-FOUND",
-                    str(skill_dst),
-                    f"kind={kind}; "
-                    "Detected customized project-local human-sync-gate skill (untouched; review manually or pass --with-human-sync/--remove-human-sync with --force)",
-                )
-            )
+        )
 
     # 3. Optional local-only git exclude (via shared probe; ONLY when target == repo_root)
     if exclude_local_git:
@@ -2036,12 +1594,7 @@ def setup_project(
             )
         else:
             exclude_file = git_probe.info_exclude
-            desired_entries: list[str] = []
-            if not effective_skip_agents and not agents_existed_before:
-                desired_entries.append("AGENTS.md")
-            skill_will_exist = with_human_sync or (skill_exists and not skill_removed)
-            if skill_will_exist:
-                desired_entries.append(SKILL_REL_DIR.as_posix() + "/")
+            desired_entries = [] if agents_existed_before else ["AGENTS.md"]
 
             existing_bytes = exclude_file.read_bytes() if exclude_file.is_file() else b""
             existing_text = existing_bytes.decode("utf-8", errors="replace")
@@ -2113,7 +1666,8 @@ def format_env_hints(dst: Path, git_probe: GitProbeResult, exclude_local_git: bo
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Install fl-ai-universal AGENTS.md (project-local by default, or opt-in user-global with clean uninstall)."
+        description="Install fl-ai-universal AGENTS.md (project-local by default, or opt-in user-global with clean uninstall).",
+        allow_abbrev=False,
     )
     parser.add_argument("--target", default=None, help="Target project directory path (project-local mode)")
     scope_group = parser.add_mutually_exclusive_group()
@@ -2126,18 +1680,14 @@ def main(argv: list[str] | None = None) -> int:
     scope_group.add_argument(
         "--remove-global",
         action="store_true",
-        help="Cleanly remove global fl-ai-universal rules, Antigravity plugin, and official global skills without harming user rules",
+        help="Cleanly remove global fl-ai-universal rules, Antigravity plugin, and retired official skills without harming user rules",
     )
     parser.add_argument(
         "--global-tools",
         default=None,
         help="Comma-separated global tools (auto, antigravity, codex, claude, gemini); valid only with --global/--remove-global",
     )
-    parser.add_argument(
-        "--home",
-        default=None,
-        help="Override home directory for global mode (primarily for testing)",
-    )
+    parser.add_argument("--home", default=None, help=argparse.SUPPRESS)  # test isolation only
     parser.add_argument("--dry-run", action="store_true", help="Preview planned actions without writing files")
     parser.add_argument(
         "--portable",
@@ -2149,18 +1699,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Add local-only ignore rules into target Git info/exclude (project-local mode only; never modifies shared .gitignore)",
     )
-    skill_group = parser.add_mutually_exclusive_group()
-    skill_group.add_argument(
-        "--with-human-sync",
-        action="store_true",
-        help="Opt-in: install or upgrade non-blocking human-sync-gate skill (project-local or --global)",
-    )
-    skill_group.add_argument(
-        "--remove-human-sync",
-        action="store_true",
-        help="Remove ONLY the human-sync-gate skill; never creates/updates rules",
-    )
-    parser.add_argument("--skip-agents", action="store_true", help="Skip creating/appending AGENTS.md / global rules")
     handoff_group = parser.add_mutually_exclusive_group()
     handoff_group.add_argument(
         "--handoff-dir",
@@ -2175,18 +1713,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Force only the explicitly selected operation (customized skill under --with/--remove-human-sync, unmanaged plugin/full AGENTS.md refresh when used alone)",
+        help="Refresh a full AGENTS.md copy (--target) or overwrite an unmanaged Antigravity plugin (--global)",
     )
-    parser.add_argument("--date", dest="stamp", default=None, help="Override YYYY-MM-DD date stamp (for testing)")
     args = parser.parse_args(argv)
 
     source_root = Path(__file__).resolve().parent.parent
     is_global_mode = bool(args.global_install or args.remove_global)
     has_handoff_action = args.handoff_dir is not None or args.clear_handoff_dir
-
-    if args.remove_human_sync and has_handoff_action:
-        print("[ERROR] --remove-human-sync cannot be combined with --handoff-dir or --clear-handoff-dir.", file=sys.stderr)
-        return 2
+    home_dir = Path(args.home) if args.home is not None else Path.home()
+    prefix = "[DRY-RUN] " if args.dry_run else ""
 
     if is_global_mode:
         if args.target is not None:
@@ -2195,23 +1730,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.exclude_local_git:
             print("[ERROR] --exclude-local-git is a project-local option and cannot be used with --global/--remove-global.", file=sys.stderr)
             return 2
-        if args.remove_global and (args.with_human_sync or args.remove_human_sync or args.skip_agents or args.portable or has_handoff_action):
-            print("[ERROR] --remove-global cannot be combined with --with-human-sync, --remove-human-sync, --skip-agents, --portable, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
+        if args.remove_global and (args.force or args.portable or has_handoff_action):
+            print("[ERROR] --remove-global cannot be combined with --force, --portable, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
             return 2
 
-        home_dir = Path(args.home) if args.home is not None else Path.home()
-        prefix = "[DRY-RUN] " if args.dry_run else ""
         partial_actions: list[Action] = []
         try:
             requested_tools = _parse_global_tools_arg(args.global_tools)
             if args.remove_global:
                 actions, selected_specs = remove_global(
-                    source_root,
-                    home_dir,
-                    tools=requested_tools,
-                    dry_run=args.dry_run,
-                    force=args.force,
-                    actions_out=partial_actions,
+                    home_dir, tools=requested_tools, dry_run=args.dry_run, actions_out=partial_actions
                 )
             else:
                 actions, selected_specs = setup_global(
@@ -2220,11 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
                     tools=requested_tools,
                     dry_run=args.dry_run,
                     portable=args.portable,
-                    with_human_sync=args.with_human_sync,
-                    remove_human_sync=args.remove_human_sync,
-                    skip_agents=args.skip_agents,
                     force=args.force,
-                    stamp=args.stamp,
                     handoff_dir=args.handoff_dir,
                     clear_handoff_dir=args.clear_handoff_dir,
                     actions_out=partial_actions,
@@ -2244,7 +1768,6 @@ def main(argv: list[str] | None = None) -> int:
             handoff_dir_arg=args.handoff_dir,
             clear_handoff_dir=args.clear_handoff_dir,
             is_remove_global=args.remove_global,
-            is_skill_uninstall=args.remove_human_sync,
             dry_run=args.dry_run,
             actions=actions,
         ):
@@ -2256,12 +1779,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.global_tools is not None:
             print("[ERROR] --global-tools requires --global or --remove-global.", file=sys.stderr)
             return 2
-        if args.exclude_local_git or args.with_human_sync or args.skip_agents or args.force:
-            print("[ERROR] Standalone --handoff-dir/--clear-handoff-dir only accepts --dry-run, --portable, --home, and --date.", file=sys.stderr)
+        if args.exclude_local_git or args.force:
+            print("[ERROR] Standalone --handoff-dir/--clear-handoff-dir only accepts --dry-run and --portable.", file=sys.stderr)
             return 2
 
-        home_dir = Path(args.home) if args.home is not None else Path.home()
-        prefix = "[DRY-RUN] " if args.dry_run else ""
         try:
             actions, _, synced_specs = configure_handoff_standalone(
                 source_root,
@@ -2270,7 +1791,6 @@ def main(argv: list[str] | None = None) -> int:
                 clear_handoff_dir=args.clear_handoff_dir,
                 dry_run=args.dry_run,
                 portable=args.portable,
-                stamp=args.stamp,
             )
         except (ValueError, FileNotFoundError, OSError) as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
@@ -2301,8 +1821,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     target_root = Path(args.target)
-    home_dir = Path(args.home) if args.home is not None else Path.home()
-
     try:
         actions, git_probe = setup_project(
             source_root,
@@ -2310,11 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             portable=args.portable,
             exclude_local_git=args.exclude_local_git,
-            with_human_sync=args.with_human_sync,
-            remove_human_sync=args.remove_human_sync,
-            skip_agents=args.skip_agents,
             force=args.force,
-            stamp=args.stamp,
             handoff_dir=args.handoff_dir,
             clear_handoff_dir=args.clear_handoff_dir,
             home_dir=home_dir if has_handoff_action else None,
@@ -2323,7 +1837,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
-    prefix = "[DRY-RUN] " if args.dry_run else ""
     for act in actions:
         print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
     for hint in format_env_hints(target_root.resolve(), git_probe, args.exclude_local_git):
@@ -2332,7 +1845,6 @@ def main(argv: list[str] | None = None) -> int:
         home_dir,
         handoff_dir_arg=args.handoff_dir,
         clear_handoff_dir=args.clear_handoff_dir,
-        is_skill_uninstall=args.remove_human_sync,
         dry_run=args.dry_run,
         actions=actions,
     ):

@@ -119,15 +119,16 @@ class SafeDiffTests(unittest.TestCase):
             self.assertIn("-    return False", out)
             self.assertIn("+        return False", out)
 
-    def test_java_whitespace_only_is_skipped(self) -> None:
+    def test_whitespace_changes_are_always_shown(self) -> None:
+        # Whitespace inside literals can change semantics; it must never be hidden.
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo)
             java_file = repo / "Demo.java"
             java_file.write_text(
                 "public class Demo {\n"
-                "    int run() {\n"
-                "        return 1;\n"
+                "    String run() {\n"
+                "        return \"a b\";\n"
                 "    }\n"
                 "}\n",
                 encoding="utf-8",
@@ -135,21 +136,28 @@ class SafeDiffTests(unittest.TestCase):
             _git(repo, "add", "Demo.java")
             _git(repo, "commit", "-m", "init")
 
-            # Whitespace-only reformat in brace language.
             java_file.write_text(
                 "public class Demo {\n"
-                "      int run() {\n"
-                "            return 1;\n"
+                "      String run() {\n"
+                "        return \"ab\";\n"
                 "      }\n"
-                "}\n",
+                "}  \n",
                 encoding="utf-8",
             )
 
             code, out, err = _run_cli(["--repo", str(repo)])
             self.assertEqual(code, 0, err)
-            self.assertIn("Demo.java", out)
-            self.assertIn("WHITESPACE-ONLY", out)
-            self.assertNotIn("return 1;", out)
+            self.assertNotIn("WHITESPACE-ONLY", out)
+            self.assertIn('+        return "ab";', out)
+            self.assertIn("+      String run() {", out)
+            self.assertIn("+}  \n", out)  # trailing spaces on the last diff line survive
+
+            code, out, err = _run_cli(["--repo", str(repo), "--file", "Demo.java"])
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("WHITESPACE-ONLY", out)
+            self.assertIn('-        return "a b";', out)
+            self.assertIn('+        return "ab";', out)
+            self.assertIn("+}  \n", out)
 
     def test_large_modified_diff_preserves_hunk_headers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,7 +365,7 @@ class SafeDiffTests(unittest.TestCase):
 
     def test_utf8_byte_budget_keeps_ascii_status_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            long_dir = Path(tmp) / ("测" * 180)
+            long_dir = Path(tmp) / ("测" * 60)  # non-ASCII path, still below Windows MAX_PATH
             long_dir.mkdir()
             (long_dir / "note.txt").write_text("hello\n", encoding="utf-8")
             proc = subprocess.run(

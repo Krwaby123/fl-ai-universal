@@ -24,18 +24,16 @@
 
 | 模块 | 作用 | 说明 |
 | :--- | :--- | :--- |
-| [AGENTS.md](AGENTS.md) | 6 条常驻行为底线（1.8 KB） | Git 边界、实跑举证、改动克制、不可逆先确认、预算看改动、按需读多模型规范 |
+| [AGENTS.md](AGENTS.md) | 6 条常驻行为底线（约 2 KB） | Git 边界、实跑举证、改动克制、动手前复述与不可逆先确认、预算看改动、项目命令入口 |
 | [multi-agent.md](multi-agent.md) | 评审 4 原则 + 可选接力流程 | 上半部分 4 条原则可直接用于跨模型或单工具子代理复审；下半部分按需取用 |
 | [scripts/safe_diff.py](scripts/safe_diff.py) | 跨目录只读 12 KB 看改动守卫 | 零依赖纯标准库，不碰 Git 暂存区，支持 `--stat` 与大文件分段钻取 |
 | [scripts/handoff.py](scripts/handoff.py) | 可选跨模型仓外交接助手 | 零依赖纯标准库，物理锁死绝不读交接目录上层（如 `D:\` / `~`），支持按仓匹配最新任务与顺延递增编号 |
-| [scripts/scratch_clean.py](scripts/scratch_clean.py) | AI 临时目录过期清扫守卫 | 零依赖纯标准库，只枚举、只清理 `<TEMP>/ai-scratch`，默认只读 12 KB 报告；`--apply` 仅删其中过期顶层条目，须负责人触发，或 AI 列出候选与大小后获确认 |
 | [scripts/guard_diff_hook.py](scripts/guard_diff_hook.py) | 可选裸 `git diff` 硬拦截 Hook | 单文件跨多客户端协议（Antigravity / Claude Code / Codex / Gemini CLI / CLI），需手动注册与解绑 |
 | [scripts/setup_project.py](scripts/setup_project.py) | 项目级安全追加 & 全局装卸脚本 | 只追加不覆盖，支持 `--dry-run`、可选 `--handoff-dir` 本机交接配置与 `--remove-global` 一键卸载 |
-| [skills/human-sync-gate/SKILL.md](skills/human-sync-gate/SKILL.md) | 可选防黑盒复习小助手 | 默认不装、永不自动弹窗；大改动前给 1 屏人话契约卡，仅主动点名时出 2 道选择题 |
 
 ---
 
-## 快速上手（手动 3 条命令）
+## 快速上手（手动命令）
 
 macOS / Linux 若无 `python` 命令，替换为 `python3` 即可。完整参数与可选 Hook 配置/解绑见 [scripts/README.md](scripts/README.md)；让 AI 自动配置见 [AI_SETUP.md](AI_SETUP.md)。
 
@@ -74,9 +72,6 @@ fl-ai-universal/
 ├── AI_SETUP.md                        # 给 AI 执行的自动配置、升级与卸载手册
 ├── AGENTS.md                          # 6 条全领域通用 AI 行为底线
 ├── multi-agent.md                     # 4 条通用评审原则 + 可选跨模型接力附录
-├── skills/
-│   └── human-sync-gate/
-│       └── SKILL.md                   # 可选防黑盒小助手（默认不装）
 └── scripts/
     ├── README.md                      # 脚本参数速查、已知边界与 Hook 接入/卸载
     ├── setup_project.py               # 项目级接入与全局装卸脚本
@@ -85,8 +80,6 @@ fl-ai-universal/
     ├── test_safe_diff.py              # safe_diff.py 单元测试
     ├── handoff.py                     # 跨模型仓外文件交接守卫（防越界 + 顺延递增编号）
     ├── test_handoff.py                # handoff.py 单元测试
-    ├── scratch_clean.py               # AI 临时目录 ai-scratch 过期清扫守卫（默认只读）
-    ├── test_scratch_clean.py          # scratch_clean.py 单元测试
     ├── guard_diff_hook.py             # 可选跨客户端裸 git diff 拦截 Hook
     └── test_guard_diff_hook.py        # guard_diff_hook.py 单元测试
 ```
