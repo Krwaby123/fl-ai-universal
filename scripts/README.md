@@ -75,6 +75,7 @@ python -X utf8 scripts/safe_diff.py --repo /path/to/plain-dir --recent-minutes 3
 - **物理防越界与防呆拦截**：绝不读取或列举 `<handoff-dir>` 的上层目录；拒绝把盘符/文件系统根（`D:\`、`/`）、用户主目录本身（`~`）、工具仓自身、目标仓库内部或包含目标仓库的父目录设成交接根目录；跳过并拦截符号链接、Windows junction 与 `..` 路径穿越。
 - **只读与写时自动建目录**：`status` / `latest` / `read` 严格只读（目录不存在时不建目录，输出 `[HANDOFF=EMPTY]`）；`next` 在通过安全校验后自动创建缺失的交接根目录与任务子目录，并通过 `O_EXCL` 独占写入防止覆写前序文件，按全局递增序号（`01`、`02`、`03`…）顺延，所有读输出硬封顶 12 KB UTF-8；`next --write-stdin` 写入超过 `8 KB` 时在 `stderr` 输出非阻断 `[SIZE-WARN]` 提醒，`[RELAY-CMD]` 按阶段生成聚焦复审口令（不扫全仓）。
 - **多仓库精准隔离**：任务目录写入 `.handoff-meta.json` 记录对应仓库，`latest --repo .` 优先命中当前仓库最新任务；若仅存在其他仓库任务则返回 `[REPO-MATCH=NONE]` 列清单，绝不串仓误读。
+- **精确定位不扫同级**：`read` / `latest` / `next` 传完整目录名 `--task YYYY-MM-DD-<slug>` 时直接打开该目录，不列举交接根；只传短名时仅列目录名，并只读取名称匹配的候选任务。`status` 以及不带 `--task` 的 `latest` / `next` 需要找最新任务，仍会扫描交接根下的任务。
 
 ```bash
 # 只读查看当前本机交接根目录与任务清单

@@ -24,6 +24,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 sys.dont_write_bytecode = True
 
@@ -572,8 +573,42 @@ def _read_task_meta(task_dir: Path) -> tuple[bool, str | None, str | None]:
     return True, repo, created_at
 
 
-def _discover_tasks(handoff_root: Path) -> list[TaskInfo]:
-    """Scan ONLY direct subdirectories of handoff_root (never touches handoff_root.parent)."""
+def _inspect_task_dir(root_resolved: Path, name: str) -> TaskInfo | None:
+    """Inspect one direct child of the handoff root; None when missing, unsafe, or not a handoff task."""
+    child = root_resolved / name
+    try:
+        st = os.stat(child, follow_symlinks=False)
+    except OSError:
+        return None
+    if _is_unsafe_entry_stat(st) is not None or not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        child_resolved = child.resolve()
+    except OSError:
+        return None
+    if not _is_within_dir(root_resolved, child_resolved) or _norm_path(child_resolved.parent) != _norm_path(root_resolved):
+        return None
+    files = _list_numbered_files(child_resolved)
+    has_meta, repo, created_at = _read_task_meta(child_resolved)
+    if not files and not has_meta:
+        # Skip unrelated empty folders that have neither numbered handoff docs nor task metadata.
+        return None
+    return TaskInfo(
+        name=name,
+        path=child_resolved,
+        repo=repo,
+        created_at=created_at,
+        files=tuple(files),
+        sort_mtime=max((f.mtime for f in files), default=st.st_mtime),
+    )
+
+
+def _discover_tasks(handoff_root: Path, name_filter: Callable[[str], bool] | None = None) -> list[TaskInfo]:
+    """Scan ONLY direct subdirectories of handoff_root (never touches handoff_root.parent).
+
+    With name_filter, sibling folders whose names do not match are skipped before any of
+    their files or metadata are read.
+    """
     if not handoff_root.is_dir():
         return []
     root_resolved = handoff_root.resolve()
@@ -586,38 +621,44 @@ def _discover_tasks(handoff_root: Path) -> list[TaskInfo]:
     for entry in entries:
         if entry.name.startswith("."):
             continue
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
+        if name_filter is not None and not name_filter(entry.name):
             continue
-        if _is_unsafe_entry_stat(st) is not None or not stat.S_ISDIR(st.st_mode):
-            continue
-        child = root_resolved / entry.name
-        try:
-            child_resolved = child.resolve()
-        except OSError:
-            continue
-        if not _is_within_dir(root_resolved, child_resolved) or _norm_path(child_resolved.parent) != _norm_path(root_resolved):
-            continue
-        files = _list_numbered_files(child_resolved)
-        has_meta, repo, created_at = _read_task_meta(child_resolved)
-        if not files and not has_meta:
-            # Skip unrelated empty folders that have neither numbered handoff docs nor task metadata.
-            continue
-        sort_mtime = max((f.mtime for f in files), default=st.st_mtime)
-        tasks.append(
-            TaskInfo(
-                name=entry.name,
-                path=child_resolved,
-                repo=repo,
-                created_at=created_at,
-                files=tuple(files),
-                sort_mtime=sort_mtime,
-            )
-        )
+        info = _inspect_task_dir(root_resolved, entry.name)
+        if info is not None:
+            tasks.append(info)
 
     tasks.sort(key=lambda t: (t.sort_mtime, t.name), reverse=True)
     return tasks
+
+
+def _locate_task_exact(handoff_root: Path, task_name: str) -> TaskInfo | None:
+    """Look up one task folder by its exact name without listing the handoff root."""
+    if not handoff_root.is_dir():
+        return None
+    task_dir = _validate_rel_inside_root(
+        handoff_root,
+        Path(task_name),
+        boundary_label="handoff root",
+        expect_file=False,
+    )
+    if not task_dir.is_dir():
+        return None
+    return _inspect_task_dir(handoff_root.resolve(), task_name)
+
+
+def _select_task(handoff_root: Path, selector: str) -> TaskInfo:
+    """Resolve --task: an exact YYYY-MM-DD-<slug> folder is opened directly; a bare slug
+    lists folder names only and reads just the matching candidates."""
+    clean = _validate_single_segment(selector, "--task")
+    if DATED_TASK_RE.match(clean.lower()):
+        found = _locate_task_exact(handoff_root, clean)
+        if found is None:
+            raise ValueError(f"Task '{selector}' not found under handoff root (exact folder lookup).")
+        return found
+    lowered = clean.lower()
+    suffix = f"-{lowered}"
+    candidates = _discover_tasks(handoff_root, lambda name: name.lower() == lowered or name.lower().endswith(suffix))
+    return _match_task_selector(candidates, clean)
 
 
 def _match_task_selector(tasks: list[TaskInfo], selector: str) -> TaskInfo:
@@ -756,8 +797,9 @@ def cmd_latest(args: argparse.Namespace, tool_repo_root: Path) -> int:
         f"[HANDOFF-ROOT] {res.path.as_posix()}",
         f"[SOURCE={res.source.upper()}]",
     ]
-    tasks = _discover_tasks(res.path)
-    if not tasks:
+    # An explicit --task is resolved by _select_task without a full sibling scan.
+    tasks = [] if args.task else _discover_tasks(res.path)
+    if not res.path.is_dir() or (not args.task and not tasks):
         lines.append("[HANDOFF=EMPTY] No handoff tasks found (read-only; no directory created).")
         _emit_capped("\n".join(lines) + "\n", args.max_bytes)
         return 0
@@ -767,7 +809,7 @@ def cmd_latest(args: argparse.Namespace, tool_repo_root: Path) -> int:
     extra_candidates: list[TaskInfo] = []
 
     if args.task:
-        selected = _match_task_selector(tasks, args.task)
+        selected = _select_task(res.path, args.task)
         match_mode = "TASK-EXPLICIT"
     elif repo_root is not None:
         matched = [t for t in tasks if _repo_matches(t.repo, repo_root)]
@@ -833,8 +875,7 @@ def cmd_read(args: argparse.Namespace, tool_repo_root: Path) -> int:
         tool_repo_root=tool_repo_root,
         target_repo_root=repo_root,
     )
-    tasks = _discover_tasks(res.path)
-    selected = _match_task_selector(tasks, args.task)
+    selected = _select_task(res.path, args.task)
     file_name = _validate_single_segment(args.file, "--file")
     target_path = _validate_rel_inside_root(
         selected.path,
@@ -877,25 +918,23 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
     if not DATE_RE.match(date_str):
         raise ValueError(f"Invalid --date '{date_str}': expected YYYY-MM-DD.")
 
-    tasks = _discover_tasks(res.path) if res.path.is_dir() else []
-
     task_name: str
     reused_existing = False
     if args.task:
         clean_task = _validate_single_segment(args.task, "--task")
         if DATED_TASK_RE.match(clean_task.lower()):
             task_name = clean_task.lower()
-            existing = [t for t in tasks if t.name.lower() == task_name]
-            if existing:
+            existing = _locate_task_exact(res.path, task_name)
+            if existing is not None:
                 if args.new_task:
-                    raise ValueError(f"Task directory already exists under --new-task: {existing[0].name}")
-                task_name = existing[0].name
+                    raise ValueError(f"Task directory already exists under --new-task: {existing.name}")
+                task_name = existing.name
                 reused_existing = True
         else:
             slug = _normalize_slug(clean_task)
             if not args.new_task:
                 suffix = f"-{slug}"
-                candidates = [t for t in tasks if t.name.lower().endswith(suffix)]
+                candidates = _discover_tasks(res.path, lambda name: name.lower().endswith(suffix))
                 if repo_root is not None:
                     repo_candidates = [t for t in candidates if _repo_matches(t.repo, repo_root)]
                     if repo_candidates:
@@ -907,14 +946,14 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
                     task_name = f"{date_str}-{slug}"
             else:
                 task_name = f"{date_str}-{slug}"
-                if any(t.name.lower() == task_name for t in tasks):
+                if _locate_task_exact(res.path, task_name) is not None:
                     raise ValueError(f"Task directory already exists under --new-task: {task_name}")
     else:
         if args.new_task:
             raise ValueError("--new-task requires --task <slug>.")
         if repo_root is None:
             raise ValueError("Provide --task <slug-or-folder> (or --repo <dir> with an existing active task).")
-        matched = [t for t in tasks if _repo_matches(t.repo, repo_root)]
+        matched = [t for t in _discover_tasks(res.path) if _repo_matches(t.repo, repo_root)]
         if matched:
             task_name = matched[0].name
             reused_existing = True

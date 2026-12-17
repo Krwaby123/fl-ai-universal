@@ -2,12 +2,15 @@
 """Unit tests for scripts/handoff.py."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -325,6 +328,75 @@ class HandoffTest(unittest.TestCase):
             self.assertEqual(0, p_man.returncode, p_man.stderr)
             self.assertIn("[MATCH=UNRECORDED-FALLBACK]", p_man.stdout)
             self.assertIn("Manual plan", p_man.stdout)
+
+    def test_explicit_task_lookup_never_reads_unrelated_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            handoff_dir = base / "ai-handoff"
+            for name, body in (("2026-12-17-target", "TARGET_BODY"), ("2026-12-16-unrelated", "SIBLING_SECRET")):
+                task = handoff_dir / name
+                task.mkdir(parents=True)
+                (task / "01-impl-gemini.md").write_text(body + "\n", encoding="utf-8")
+                (task / ho.TASK_META_FILENAME).write_text('{"version": 1, "repo": "x"}', encoding="utf-8")
+            root_norm = os.path.normcase(str(handoff_dir.resolve()))
+            sibling_norm = os.path.normcase(str((handoff_dir / "2026-12-16-unrelated").resolve()))
+            common = ("--dir", str(handoff_dir), "--home", str(fake_home))
+
+            def run_spied(*argv: str) -> tuple[int, str, list[str], list[str]]:
+                out = io.StringIO()
+                with mock.patch.object(ho.os, "scandir", wraps=os.scandir) as scan_spy, mock.patch.object(
+                    ho, "_read_task_meta", wraps=ho._read_task_meta
+                ) as meta_spy, contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = ho.main(list(argv))
+                scanned = [os.path.normcase(str(Path(c.args[0]).resolve())) for c in scan_spy.call_args_list]
+                metas = [os.path.normcase(str(Path(c.args[0]).resolve())) for c in meta_spy.call_args_list]
+                return rc, out.getvalue(), scanned, metas
+
+            # Exact YYYY-MM-DD-<slug> folder: the handoff root itself is never listed.
+            for argv in (
+                ("read", *common, "--task", "2026-12-17-target", "--file", "01-impl-gemini.md"),
+                ("latest", *common, "--task", "2026-12-17-target", "--read"),
+                ("next", *common, "--task", "2026-12-17-target", "--stage", "codereview", "--model", "claude", "--dry-run"),
+            ):
+                rc, out, scanned, metas = run_spied(*argv)
+                self.assertEqual(0, rc, argv)
+                self.assertNotIn(root_norm, scanned, argv)
+                self.assertNotIn(sibling_norm, scanned + metas, argv)
+                self.assertNotIn("SIBLING_SECRET", out)
+                self.assertNotIn("2026-12-16-unrelated", out)
+            self.assertIn("[NEXT-SEQ] 02", out)
+
+            # Bare slug: names are listed, but unrelated siblings are never opened.
+            for argv in (
+                ("read", *common, "--task", "target", "--file", "01-impl-gemini.md"),
+                ("next", *common, "--task", "target", "--stage", "codereview", "--model", "claude", "--dry-run"),
+            ):
+                rc, out, scanned, metas = run_spied(*argv)
+                self.assertEqual(0, rc, argv)
+                self.assertNotIn(sibling_norm, scanned + metas, argv)
+                self.assertNotIn("2026-12-16-unrelated", out)
+            self.assertIn("[TASK] 2026-12-17-target (reused)", out)
+
+            # Missing exact task fails cleanly without listing what else exists.
+            rc, out, scanned, _ = run_spied("read", *common, "--task", "2026-12-18-missing", "--file", "01-impl-gemini.md")
+            self.assertEqual(2, rc)
+            self.assertNotIn(root_norm, scanned)
+
+            # Exact lookup still refuses a task folder that is a link pointing outside the root.
+            outside_dir = base / "outside-secret"
+            outside_dir.mkdir()
+            (outside_dir / "01-plan-secret.md").write_text("SECRET_DATA\n", encoding="utf-8")
+            if _create_dir_link(handoff_dir / "2099-01-01-evil-link", outside_dir):
+                for argv in (
+                    ("read", *common, "--task", "2099-01-01-evil-link", "--file", "01-plan-secret.md"),
+                    ("latest", *common, "--task", "2099-01-01-evil-link", "--read"),
+                    ("next", *common, "--task", "2099-01-01-evil-link", "--stage", "plan", "--model", "gemini", "--dry-run"),
+                ):
+                    proc = _run_handoff(*argv)
+                    self.assertEqual(2, proc.returncode, argv)
+                    self.assertNotIn("SECRET_DATA", proc.stdout)
 
     def test_traversal_and_symlink_escape_are_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

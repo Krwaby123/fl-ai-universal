@@ -54,7 +54,7 @@
 - **优先用 `handoff.py` 机械读写（免手打路径 + 物理锁死目录）**：
   - 根目录按 `--dir` > `FL_AI_HANDOFF_DIR` > `~/.config/fl-ai-universal/handoff.json`（由 `setup_project.py --handoff-dir <路径或default>` 本机写入，不入项目 Git）> 默认 `~/.fl-ai-handoff` 自动解析；`next` 在目录未建时安全自动创建，`latest`/`status`/`read` 严格只读不建目录。
   - **落盘交接**（窗口 A）：`python -X utf8 "<fl-ai-universal>/scripts/handoff.py" next --repo . --task <任务短名> --stage impl --model <模型> --write-stdin`（续轮省略 `--task` 自动复用同仓最新任务并顺延编号；写入超过 `8 KB` 时会在 `stderr` 输出 `[SIZE-WARN]` 提醒，不阻断）。
-  - **读最新交接**（窗口 B / 新会话）：`python -X utf8 "<fl-ai-universal>/scripts/handoff.py" latest --repo . --read`（自动匹配当前仓最新任务，12 KB 硬封顶；查指定历史稿用 `read --task <任务> --file <文件名>`）。
+  - **读最新交接**（窗口 B / 新会话）：`python -X utf8 "<fl-ai-universal>/scripts/handoff.py" latest --repo . --read`（自动匹配当前仓最新任务，12 KB 硬封顶；查指定历史稿用 `read --task <任务> --file <文件名>`；接棒时传完整目录名 `--task YYYY-MM-DD-<slug>` 可直接定位、不扫同级任务，`status` 及不带 `--task` 的 `latest`/`next` 仍会扫描交接根）。
 - **严禁向上越界（目录硬锁死）**：所有 Agent 仅允许访问目标代码仓与本次指定的任务子目录 `<handoff-dir>/<YYYY-MM-DD>-<task>/`，**严禁通过 `..`、列目录、全局检索或向上探测等方式读取 `<handoff-dir>` 的上层目录（如 `D:\` 等盘符根目录或用户主目录）及无关同级目录**；客户端若需添加额外目录权限，只可精确到 `<handoff-dir>`（或其任务子目录），绝不授权其父目录。
 - **末行必附「下一棒一键复制卡」（单个 `text` 代码块）**：交接 `.md` 正文用正常 Markdown（不套外层代码块）；每次新建交接文件后，在聊天里只写 2～3 行进度总结，末尾用**单个 `text` 代码块**贴出下一棒短卡（可直接基于 `handoff.py next` 输出的 `[RELAY-CMD]` 补齐豁免摘要）：
   - **发给复审方**：写明读取 `<刚新建文件>`、对照原需求（若汇报顶部未写则在此补 1 句原话或出处）与 `safe_diff.py` 实际改动做复审并新建 `<下一编号文件>` + 3 条要求：① 严格只读目标仓、禁改前序文件、**严禁读取/列举 `<handoff-dir>` 上层及无关目录**，只审不写码；② 不扫全仓、主动追查 1 处最可能推翻结论的未改调用点/反例，首行三态表态，`🔴` 须带四要素并过 ROI 阀门，末尾附一行未验项；③ 尊重顶部 `【负责人已拍板豁免项】`。
