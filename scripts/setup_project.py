@@ -1094,7 +1094,8 @@ def setup_global(
                         Action(
                             "APPEND",
                             str(rules_dst),
-                            f"Preserved existing {spec.display_name} global rules and appended managed {REPO_NAME} block ({date_str})",
+                            f"Appended managed {REPO_NAME} block ({date_str}) after existing {spec.display_name} rules; "
+                            "check them for duplicates of this block",
                         )
                     )
 
