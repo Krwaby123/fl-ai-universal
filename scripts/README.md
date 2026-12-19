@@ -2,17 +2,24 @@
 
 > 脚本参数、已知边界与可选 Hook 接入/卸载的唯一维护点。macOS / Linux 无 `python` 时改用 `python3`。
 
-## 一、`setup_project.py` — 项目级接入与可选全局装卸
+## 一、`setup_project.py` — 项目级接入、全局装卸与无损一键更新
 
-- **项目级只追加不覆盖**：无 `AGENTS.md` 时复制 `templates/AGENTS.md` 并填本机仓路径，`--portable` 保留占位符；已有时无托管块就末尾追加、有托管块就原地刷新，块外字节不变，混合 LF/CRLF 也不变；完整副本默认跳过，`--force` 才整份刷新，会覆盖自定义构建命令。
+- **托管区指纹与零丢失校验**：新写入的全部托管块（全局规则、Antigravity 插件 `rules/AGENTS.md`、项目追加块、项目完整版第 1～5 条，以及未来 `SKILL.md`）均在严格 `start` 头内嵌 `scope`、`mode` 与 128-bit 截断 `sha256`（绑定 `scope|mode` 与 LF 规范化正文；未来 `SKILL.md` 另带 `fm_sha256` 独立校验 YAML Frontmatter）。历史无指纹块与旧版 `fl-ai-universal:full` 文件均走单一参数元组正向重放比对；任一字符、头备注、模式或路径混搭不匹配一律 `SKIP [USER-MODIFIED]`，保留原文件与 BOM/CRLF 字节。
+- **无损一键更新（`--update`）**：与首次安装彻底分离，**只刷新仍处于托管且校验通过的区域**，绝不新建缺件、绝不向已删光我方块的文件回填、严禁组合 `--force` 或 `--portable`（自动保真原 `local`/`portable` 模式）。可单跑全局，或附加 `--target <项目>` 合并全局与当前项目一次更新（仅更新当前项目传 `--global-tools none`）。
+- **整批排他锁与快照门禁（`--expect-plan` / `--confirm-delete`）**：`--update --dry-run` 零落盘并输出覆盖全批候选目标完整原始字节的 `[PLAN-DIGEST]` 与 `[UPDATE-STATUS=UP-TO-DATE|CLEAN|NEEDS-CONFIRM]`。落盘执行按序拿齐 `~/.config/fl-ai-universal/locks/` 下全部目标排他锁，锁内重读并复核整批计划通过后才执行首笔写删；任一目标变动即报 `[PLAN-STALE]` 整批零写入退出。**操作前提**：从锁内最终复核至整批写删结束期间，其他外部写入者（如外部编辑器手动保存或不同用户目录实例）不同时修改该批目标。
+- **旧版小助手与删除确认**：`--update` 对未改动的官方已停用 `human-sync-gate/SKILL.md` 及随之变空的上级目录逐项报 `[DELETE-PENDING]` 并纳入 `[PLAN-DIGEST]`，须用户明确同意后同时传 `--confirm-delete --expect-plan <64位指纹>` 才按清单清理（目录集合变化即整批 `[PLAN-STALE]`；已知停用路径上的自改或用户自有 `SKILL.md` 报 `USER-MODIFIED` 触发 `NEEDS-CONFIRM` 停手且永不删除）；`--remove-global` 仅清理全局未改动官方副本。
+- **项目级只追加不覆盖**：无 `AGENTS.md` 时复制 `templates/AGENTS.md`（1～5 条包进 `scope: project-full` 托管块，第 6 条构建命令在块外永不被常规更新覆盖），`--portable` 保留占位符；已有时无托管块就末尾追加，已有合法旧 `full` 标记且前 5 条精确命中历史官方前缀时原地包裹前 5 条并原字节保留第 6 条及以后，有歧义即跳过；仅 `--target --force` 才整份重置模板。
 - **全局重叠提示**：本机已装托管全局规则时，项目级预览与执行都会输出 `[GLOBAL-OVERLAP]`，提醒同一工具会重复加载规则；只提示，不改变写入行为。
-- **防误用**：拒绝把本仓作为 `--target`；`--dry-run` 零落盘；拒绝经链接或 junction 越界；不擅自 `git init`；已删参数与缩写直接报错、零写入。
-- **全局装卸**：`--global` 只写本机已装客户端：Antigravity 独立插件、Codex、Claude Code、Gemini CLI，可用 `--global-tools antigravity,codex` 限定；`--remove-global` 卸载全部托管全局规则、插件与本机交接配置，不删历史交接文档，**不动手工注册的 Hook**。
-- **已停用的小助手**：旧版 `human-sync-gate` 只报 `[RETIRED-FOUND]`；仅 `--remove-global` 按冻结哈希删除未改动的官方全局副本，自改副本保留；项目级副本只报告，核对后手动移除。
-- **本机交接目录，可选**：`--handoff-dir <目录|default>` 写入 `~/.config/fl-ai-universal/handoff.json` 并安全建目录，`default` 即 `~/.fl-ai-handoff`；项目级永不把个人路径写进项目 `AGENTS.md`；独立执行 `--handoff-dir` / `--clear-handoff-dir` 会同步刷新已装全局规则，不新装未启用工具。
+- **防误用**：拒绝把本仓作为 `--target`；`--dry-run` 零落盘（不建锁目录）；拒绝经链接或 junction 越界；不擅自 `git init`；已删参数与缩写直接报错、零写入。
+- **全局装卸**：`--global` 只写本机已装客户端：Antigravity 独立插件、Codex、Claude Code、Gemini CLI，可用 `--global-tools antigravity,codex` 限定；`--remove-global` 卸载全部托管全局规则（Antigravity `rules/AGENTS.md` 若块外有自加规则仅剥托管块并保留文件）、插件与本机交接配置，不删历史交接文档，**不动手工注册的 Hook**。
+- **本机交接目录，可选**：`--handoff-dir <目录|default>` 写入 `~/.config/fl-ai-universal/handoff.json` 并安全建目录，`default` 即 `~/.fl-ai-handoff`；项目级永不把个人路径写进项目 `AGENTS.md`；独立执行 `--handoff-dir` / `--clear-handoff-dir` 以纯更新语义同步刷新已装全局规则，不新装未启用工具、不重建缺件、不覆盖自改块。
 - **本机排除**：`--exclude-local-git` 只写当前仓 `info/exclude`，linked worktree 同样适用，不改 `.gitignore`；父仓子目录与坏 `.git` 自动跳过。
 
 ```bash
+python -X utf8 scripts/setup_project.py --update --dry-run
+python -X utf8 scripts/setup_project.py --update --target /path/to/project --dry-run
+python -X utf8 scripts/setup_project.py --update --expect-plan <64位指纹>
+python -X utf8 scripts/setup_project.py --update --confirm-delete --expect-plan <64位指纹>
 python -X utf8 scripts/setup_project.py --target /path/to/project --dry-run
 python -X utf8 scripts/setup_project.py --target /path/to/project --exclude-local-git
 python -X utf8 scripts/setup_project.py --global --global-tools antigravity,codex --dry-run

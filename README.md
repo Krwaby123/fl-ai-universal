@@ -1,7 +1,7 @@
 # fl-ai-universal
 
-> **让 AI 帮你配置**：把本仓地址发给任意 AI，说「拉取/看下 `fl-ai-universal`，帮我配置」即可；首次跳过的可选项，日后对 AI 说「帮我补配交接目录」即可补开。
-> **给执行配置的 AI**：收到拉取、安装、升级、补配交接目录或卸载请求时，必须先读取 [AI_SETUP.md](AI_SETUP.md)，按其中的探测、预览与确认流程执行；首次配置时须按预览结果主动向用户确认生效范围与可选项，包括是否开启本机交接目录；无法读取时暂停配置。普通阅读和代码评审无需加载该文件。
+> **让 AI 帮你配置或一键更新**：首次接入把本仓地址发给任意 AI，说「拉取/看下 `fl-ai-universal`，帮我配置」；以后只需说「拉取最新版 `fl-ai-universal`」即可无损只更新托管区、不动你自己的设置；首次跳过的可选项，日后说「帮我补配交接目录」即可补开。
+> **给执行配置或更新的 AI**：收到拉取最新版、升级、安装、补配交接目录或卸载请求时，必须先读取 [AI_SETUP.md](AI_SETUP.md)，严格按其中的安全拉取、预览、快照指纹与门禁规则执行；无法读取时暂停操作。普通阅读和代码评审无需加载该文件。
 
 跨工具通用的个人 AI 研发底座，支持 Antigravity、Claude Code、Codex、Gemini CLI 等客户端。
 
@@ -34,7 +34,7 @@
 | [scripts/safe_diff.py](scripts/safe_diff.py) | 跨目录只读 12 KB 看改动守卫 | 零依赖纯标准库，不碰 Git 暂存区，支持 `--stat` 与大文件分段钻取 |
 | [scripts/handoff.py](scripts/handoff.py) | 可选跨模型仓外交接助手 | 零依赖纯标准库，不读交接目录上层，支持按仓匹配最新任务与顺延递增编号 |
 | [scripts/guard_diff_hook.py](scripts/guard_diff_hook.py) | 可选裸 `git diff` 硬拦截 Hook | 单文件适配多客户端，需手动注册与解绑 |
-| [scripts/setup_project.py](scripts/setup_project.py) | 项目级安全追加 & 全局装卸脚本 | 只追加不覆盖，支持 `--dry-run`、可选 `--handoff-dir` 本机交接配置与 `--remove-global` 一键卸载 |
+| [scripts/setup_project.py](scripts/setup_project.py) | 项目级接入、全局装卸与无损一键更新 | 指纹校验只动托管区、绝不覆盖自改与回填已删块，支持 `--update --expect-plan` 锁内整批验签与 `--remove-global` 卸载 |
 
 ---
 
@@ -52,10 +52,15 @@ python -X utf8 scripts/setup_project.py --global --dry-run
 python -X utf8 scripts/setup_project.py --global
 python -X utf8 scripts/setup_project.py --remove-global
 
-# 3. 只读查看任意仓库改动，封顶 12 KB
+# 3. 已有用户无损更新（先预览拿 PLAN-DIGEST，仅刷新校验通过的托管区，不新建不回填）
+python -X utf8 scripts/setup_project.py --update --dry-run
+python -X utf8 scripts/setup_project.py --update --target /path/to/your-project --dry-run
+python -X utf8 scripts/setup_project.py --update --expect-plan <PLAN-DIGEST>
+
+# 4. 只读查看任意仓库改动，封顶 12 KB
 python -X utf8 scripts/safe_diff.py --repo /path/to/any-repo
 
-# 4. 可选：补配 / 修改 / 取消本机交接目录
+# 5. 可选：补配 / 修改 / 取消本机交接目录
 python -X utf8 scripts/setup_project.py --handoff-dir default --dry-run
 python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff
 python -X utf8 scripts/setup_project.py --clear-handoff-dir

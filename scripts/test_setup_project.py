@@ -194,15 +194,10 @@ class SetupProjectTest(unittest.TestCase):
             target = Path(tmp) / "legacy_append"
             target.mkdir()
             before_bytes = b"# Existing Project\r\n\n1. Custom rule A\r\n2. Custom rule B\n\n"
-            old_block = (
-                "<!-- fl-ai-universal:start | source: fl-ai-universal | date: 2026-12-09 -->\n"
-                "---\n\n"
-                "## fl-ai-universal 接入补充（2026-12-09 · 来自 fl-ai-universal）\n\n"
-                "3. **人脑防黑盒双路口**：旧版强制弹窗。\n"
-                "<!-- fl-ai-universal:end -->"
-            ).encode("utf-8")
+            # 1. An authentic historical 3eea59b (2026-12-09) block upgrades in place preserving outer bytes verbatim.
+            official_old_block = sp._render_legacy_append_v1(REPO_ROOT.as_posix(), "2026-12-09").encode("utf-8")
             after_bytes = b"\r\n# Footer kept byte-exact\r\n"
-            (target / "AGENTS.md").write_bytes(before_bytes + old_block + after_bytes)
+            (target / "AGENTS.md").write_bytes(before_bytes + official_old_block + after_bytes)
 
             actions, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-10")
             self.assertEqual(["UPDATE"], [a.op for a in actions])
@@ -210,9 +205,25 @@ class SetupProjectTest(unittest.TestCase):
             self.assertTrue(updated_bytes.startswith(before_bytes))
             self.assertTrue(updated_bytes.endswith(after_bytes))
             self.assertNotIn("人脑防黑盒双路口".encode("utf-8"), updated_bytes)
+            self.assertIn(b"sha256:", updated_bytes)
 
             rerun, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-11")
             self.assertEqual(["SKIP"], [a.op for a in rerun])
+
+            # 2. A customized / abbreviated legacy block is protected (USER-MODIFIED, zero writes).
+            custom_old_block = (
+                "<!-- fl-ai-universal:start | source: fl-ai-universal | date: 2026-12-09 -->\n"
+                "---\n\n"
+                "## fl-ai-universal 接入补充（2026-12-09 · 来自 fl-ai-universal）\n\n"
+                "3. **人脑防黑盒双路口**：用户自定义改写。\n"
+                "<!-- fl-ai-universal:end -->"
+            ).encode("utf-8")
+            custom_payload = before_bytes + custom_old_block + after_bytes
+            (target / "AGENTS.md").write_bytes(custom_payload)
+            prot, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-11")
+            self.assertEqual(["SKIP"], [a.op for a in prot])
+            self.assertIn("USER-MODIFIED", prot[0].detail)
+            self.assertEqual(custom_payload, (target / "AGENTS.md").read_bytes())
 
     def test_retired_skill_cleanup_is_hash_gated_across_scopes(self) -> None:
         self.assertEqual(3, len(sp.RETIRED_SKILL_LF_SHA256))
@@ -430,7 +441,8 @@ class SetupProjectTest(unittest.TestCase):
             rules_text = plugin_rules.read_text(encoding="utf-8")
             self.assertIn("项目规则优先", rules_text)
             self.assertNotIn("<按当前项目替换为真实构建 / 单测 / lint 命令>", rules_text)
-            self.assertIn("fl-ai-universal:full | scope: global", rules_text)
+            self.assertIn("fl-ai-universal:start | scope: global", rules_text)
+            self.assertIn("sha256:", rules_text)
 
             codex_after = codex_agents.read_bytes()
             self.assertTrue(codex_after.startswith(codex_orig))
@@ -1133,8 +1145,10 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
     SOURCE_REF = "/fixture/fl-ai-universal"
     HANDOFF_DIR = "/fixture/ai-handoff"
     STAMP = "2026-01-01"
-    # Post-slimming measurements: full 1855 / append 674 / global 1858 / global+handoff 2029 bytes (x1.1, ceil).
-    BUDGETS = {"full": 2041, "append": 742, "global": 2044, "global_handoff": 2232}
+    # Measurements with fingerprinted start/end headers: full 2047 / append 748 / global 1915 / global+handoff 2086 B (x1.1, ceil).
+    BUDGETS = {"full": 2252, "append": 823, "global": 2107, "global_handoff": 2295}
+    # Rule prose excluding HTML comment marker lines must stay strictly within the original slim budgets.
+    BODY_BUDGETS = {"full": 1950, "append": 630, "global": 1900, "global_handoff": 2080}
 
     def _artifacts(self) -> dict[str, str]:
         template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
@@ -1153,8 +1167,14 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
     def test_generated_rules_stay_within_budget_and_keep_key_content(self) -> None:
         for name, text in self._artifacts().items():
             with self.subTest(artifact=name):
-                size = len(text.replace("\r\n", "\n").encode("utf-8"))
+                lf_text = text.replace("\r\n", "\n")
+                size = len(lf_text.encode("utf-8"))
                 self.assertLessEqual(size, self.BUDGETS[name], f"{name} grew to {size} bytes")
+                body_only = "\n".join(
+                    ln for ln in lf_text.splitlines() if not ln.lstrip().startswith("<!-- fl-ai-universal:")
+                )
+                body_size = len(body_only.encode("utf-8"))
+                self.assertLessEqual(body_size, self.BODY_BUDGETS[name], f"{name} body grew to {body_size} bytes")
                 self.assertIn(f"{self.SOURCE_REF}/scripts/safe_diff.py", text)
                 self.assertIn(f"{self.SOURCE_REF}/multi-agent.md", text)
                 if name == "append":
@@ -1172,6 +1192,602 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
                     self.assertIn(self.HANDOFF_DIR, text)
                 else:
                     self.assertNotIn(self.HANDOFF_DIR, text)
+
+
+class LosslessUpdateTest(unittest.TestCase):
+    """Exhaustive boundary tests for lossless --update, forward-replay, plan-digest, locking, and SKILL.md."""
+
+    def _make_fake_source(self, base: Path, *, rule4_extra: str = "") -> Path:
+        src = base / "src_repo"
+        (src / "templates").mkdir(parents=True)
+        tmpl = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        if rule4_extra:
+            tmpl = tmpl.replace("已获批准不再追问；", f"已获批准不再追问（{rule4_extra}）；")
+        (src / "templates" / "AGENTS.md").write_text(tmpl, encoding="utf-8")
+        return src
+
+    def test_blocker1_mixed_path_legacy_block_and_portable_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            proj = base / "proj"
+            proj.mkdir()
+
+            # 1. Mixed-path counterexample: cmd1 uses <fl-ai-universal>, cmd2 uses local repo path -> zero writes!
+            mixed_legacy = (
+                "# Team Project\n\n"
+                "<!-- fl-ai-universal:start | source: fl-ai-universal | date: 2026-12-10 -->\n"
+                "---\n\n"
+                "## fl-ai-universal 接入补充（2026-12-10 · 来自 fl-ai-universal）\n\n"
+                "1. **省上下文看改动**：查看当前工作区改动或跨模型复审统一执行 "
+                "`python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`"
+                "（严格只读不碰暂存区、12 KB 字节硬封顶；非 Git 目录自动降级为只读最近修改清单，坏仓报错不误判 Clean）。\n"
+                "2. **多模型协同联调（按需读取）**：仅进入多模型评审/编码接力时按需读取 "
+                f"`{REPO_ROOT.as_posix()}/multi-agent.md`（日常单模型小改不预读）。\n"
+                "<!-- fl-ai-universal:end -->\n"
+            ).encode("utf-8")
+            agents = proj / "AGENTS.md"
+            agents.write_bytes(mixed_legacy)
+
+            res_mixed = sp.update_managed(REPO_ROOT, home, target_root=proj, include_global=False, stamp="2026-12-19")
+            self.assertEqual("NEEDS-CONFIRM", res_mixed.status)
+            self.assertTrue(any(a.op == "SKIP" and "USER-MODIFIED" in a.detail for a in res_mixed.actions), res_mixed.actions)
+            self.assertEqual(mixed_legacy, agents.read_bytes())
+
+            # 2. Pure portable legacy block updates in place and PRESERVES portable mode (never injects local path).
+            portable_legacy = (
+                "# Portable Repo\n\n"
+                + sp._render_legacy_append_v1("<fl-ai-universal>", "2026-12-09")
+                + "\n"
+            ).encode("utf-8")
+            agents.write_bytes(portable_legacy)
+            res_port = sp.update_managed(REPO_ROOT, home, target_root=proj, include_global=False, stamp="2026-12-19")
+            self.assertEqual("CLEAN", res_port.status)
+            updated_text = agents.read_text(encoding="utf-8")
+            self.assertIn("mode: portable", updated_text)
+            self.assertIn("<fl-ai-universal>/scripts/safe_diff.py", updated_text)
+            self.assertNotIn(REPO_ROOT.as_posix(), updated_text)
+
+            # 3. Tampering ONLY header mode: portable -> local (body unchanged) must fail sha256 & coherence -> zero writes!
+            tampered_mode = updated_text.replace("mode: portable", "mode: local", 1).encode("utf-8")
+            agents.write_bytes(tampered_mode)
+            res_tamper = sp.update_managed(REPO_ROOT, home, target_root=proj, include_global=False, stamp="2026-12-20")
+            self.assertEqual("NEEDS-CONFIRM", res_tamper.status)
+            self.assertTrue(any(a.op == "SKIP" and "USER-MODIFIED" in a.detail for a in res_tamper.actions))
+            self.assertEqual(tampered_mode, agents.read_bytes())
+
+            # 4. Adding a custom note inside start or end marker line -> zero writes!
+            tampered_start = updated_text.replace(" -->\n---", " | my-note -->\n---", 1).encode("utf-8")
+            agents.write_bytes(tampered_start)
+            res_hdr = sp.update_managed(REPO_ROOT, home, target_root=proj, include_global=False, stamp="2026-12-20")
+            self.assertEqual("NEEDS-CONFIRM", res_hdr.status)
+            self.assertEqual(tampered_start, agents.read_bytes())
+
+            tampered_end = updated_text.replace("<!-- fl-ai-universal:end -->", "<!-- fl-ai-universal:end | keep -->").encode("utf-8")
+            agents.write_bytes(tampered_end)
+            res_end = sp.update_managed(REPO_ROOT, home, target_root=proj, include_global=False, stamp="2026-12-20")
+            self.assertEqual("NEEDS-CONFIRM", res_end.status)
+            self.assertEqual(tampered_end, agents.read_bytes())
+
+    def test_blocker2_stale_plan_aborts_whole_batch_and_never_overwrites_outer_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir(parents=True)
+            proj = base / "proj"
+            proj.mkdir()
+
+            src_v1 = self._make_fake_source(base / "v1")
+            src_v2 = self._make_fake_source(base / "v2", rule4_extra="新版强化")
+            # Keep same path by updating src_v1's template after initial install so source_ref matches!
+            sp.setup_global(src_v1, home, tools=["codex", "claude"], stamp="2026-12-10")
+            codex_md = home / ".codex" / "AGENTS.md"
+            claude_md = home / ".claude" / "CLAUDE.md"
+            proj_md = proj / "AGENTS.md"
+            codex_md.write_bytes(b"# User A\n\n" + codex_md.read_bytes())
+            sp.setup_project(src_v1, proj, stamp="2026-12-10")
+
+            # Upgrade source template in place to v2.
+            (src_v1 / "templates" / "AGENTS.md").write_text(
+                (src_v2 / "templates" / "AGENTS.md").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+
+            # 1. Preview across 3 targets (Codex, Claude, Project); dry-run creates NO locks dir.
+            dry = sp.update_managed(src_v1, home, target_root=proj, dry_run=True, stamp="2026-12-19")
+            self.assertEqual("CLEAN", dry.status)
+            self.assertFalse((home / sp.LOCK_REL_DIR).exists(), "--dry-run must not create lock dir")
+
+            # 2. Modify ONLY the LAST target's outer content (rule 6 in proj/AGENTS.md) before apply -> WHOLE BATCH zero writes!
+            codex_before = codex_md.read_bytes()
+            claude_before = claude_md.read_bytes()
+            proj_edited = proj_md.read_text(encoding="utf-8").replace(
+                "<按当前项目替换为真实构建 / 单测 / lint 命令>", "`cargo test`"
+            ).encode("utf-8")
+            proj_md.write_bytes(proj_edited)
+
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(src_v1, home, target_root=proj, expect_plan=dry.plan_digest, stamp="2026-12-19")
+            self.assertEqual(codex_before, codex_md.read_bytes(), "First target must stay untouched when last target is stale")
+            self.assertEqual(claude_before, claude_md.read_bytes())
+            self.assertEqual(proj_edited, proj_md.read_bytes())
+
+            # 3. Re-preview after edit, then external editor DELETES the managed block from Codex -> must NOT resurrect!
+            dry2 = sp.update_managed(src_v1, home, target_root=proj, dry_run=True, stamp="2026-12-19")
+            codex_user_only = b"# User B only (deleted managed block)\n"
+            codex_md.write_bytes(codex_user_only)
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(src_v1, home, target_root=proj, expect_plan=dry2.plan_digest, stamp="2026-12-19")
+            self.assertEqual(codex_user_only, codex_md.read_bytes())
+            self.assertEqual(claude_before, claude_md.read_bytes())
+            self.assertEqual(proj_edited, proj_md.read_bytes())
+
+            # 4. Fresh preview + apply now updates Claude & Project ONLY, leaves Codex user-only untouched (never re-appends!).
+            dry3 = sp.update_managed(src_v1, home, target_root=proj, dry_run=True, stamp="2026-12-19")
+            self.assertEqual("CLEAN", dry3.status)
+            applied = sp.update_managed(src_v1, home, target_root=proj, expect_plan=dry3.plan_digest, stamp="2026-12-19")
+            self.assertEqual("CLEAN", applied.status)
+            self.assertEqual(codex_user_only, codex_md.read_bytes())
+            self.assertIn("新版强化", claude_md.read_text(encoding="utf-8"))
+            self.assertIn("新版强化", proj_md.read_text(encoding="utf-8"))
+            self.assertIn("`cargo test`", proj_md.read_text(encoding="utf-8"))
+
+    def test_fork1b_confirmed_delete_and_stale_abort_on_edited_retired_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            (home / ".codex").mkdir(parents=True)
+            proj = base / "proj"
+            proj.mkdir()
+
+            global_skill = home / ".codex" / "skills" / "human-sync-gate" / "SKILL.md"
+            proj_skill = proj / sp.RETIRED_SKILL_PROJECT_REL
+            for sk in (global_skill, proj_skill):
+                sk.parent.mkdir(parents=True)
+                sk.write_bytes(PREVIOUS_SKILL_LF)
+
+            # 1. Preview explicitly lists official retired skill files AND every ancestor dir that will become empty.
+            dry = sp.update_managed(REPO_ROOT, home, target_root=proj, dry_run=True, stamp="2026-12-19")
+            self.assertEqual("NEEDS-CONFIRM", dry.status)
+            pending_files = [t.path for t in dry.targets if t.op == "DELETE-PENDING" and not t.is_dir]
+            pending_dirs = [t.path for t in dry.targets if t.op == "DELETE-PENDING" and t.is_dir]
+            self.assertEqual({global_skill.resolve(), proj_skill.resolve()}, set(pending_files))
+            self.assertEqual(
+                {
+                    (home / ".codex" / "skills" / "human-sync-gate").resolve(),
+                    (home / ".codex" / "skills").resolve(),
+                    (proj / ".agents" / "skills" / "human-sync-gate").resolve(),
+                    (proj / ".agents" / "skills").resolve(),
+                    (proj / ".agents").resolve(),
+                },
+                set(pending_dirs),
+            )
+            self.assertEqual(7, sum(1 for a in dry.actions if a.op == "DELETE-PENDING"))
+            self.assertTrue(global_skill.is_file() and proj_skill.is_file())
+
+            # 2. --confirm-delete without --expect-plan is rejected.
+            with self.assertRaises(ValueError):
+                sp.update_managed(REPO_ROOT, home, target_root=proj, confirm_delete=True, stamp="2026-12-19")
+
+            # 3. Apply WITHOUT --confirm-delete keeps retired skills and dirs untouched.
+            keep_res = sp.update_managed(REPO_ROOT, home, target_root=proj, expect_plan=dry.plan_digest, stamp="2026-12-19")
+            self.assertEqual("NEEDS-CONFIRM", keep_res.status)
+            self.assertTrue(global_skill.is_file() and proj_skill.is_file())
+
+            # 4. If user edits proj_skill BEFORE confirming deletion -> StalePlanError, ZERO deletes!
+            edited_skill = PREVIOUS_SKILL_LF + b"\n# My custom checklist\n"
+            proj_skill.write_bytes(edited_skill)
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(
+                    REPO_ROOT, home, target_root=proj, expect_plan=dry.plan_digest, confirm_delete=True, stamp="2026-12-19"
+                )
+            self.assertTrue(global_skill.is_file())
+            self.assertEqual(edited_skill, proj_skill.read_bytes())
+
+            # 5. Fresh preview lists ONLY global_skill + its 2 prunable dirs; confirmed delete removes ONLY those 3!
+            dry2 = sp.update_managed(REPO_ROOT, home, target_root=proj, dry_run=True, stamp="2026-12-19")
+            self.assertEqual(1, sum(1 for t in dry2.targets if t.op == "DELETE-PENDING" and not t.is_dir))
+            self.assertEqual(2, sum(1 for t in dry2.targets if t.op == "DELETE-PENDING" and t.is_dir))
+            sp.update_managed(
+                REPO_ROOT, home, target_root=proj, expect_plan=dry2.plan_digest, confirm_delete=True, stamp="2026-12-19"
+            )
+            self.assertFalse(global_skill.exists())
+            self.assertFalse((home / ".codex" / "skills").exists())
+            self.assertEqual(edited_skill, proj_skill.read_bytes())
+
+            # 6. Sibling moved away between preview and apply changes prunable dir set -> StalePlanError, ZERO deletes!
+            global_skill.parent.mkdir(parents=True)
+            global_skill.write_bytes(PREVIOUS_SKILL_LF)
+            sibling = home / ".codex" / "skills" / "other-skill" / "SKILL.md"
+            sibling.parent.mkdir(parents=True)
+            sibling.write_text("# Keep me\n", encoding="utf-8")
+
+            dry_sib = sp.update_managed(REPO_ROOT, home, tools=["codex"], dry_run=True, stamp="2026-12-19")
+            sib_dirs = {t.path for t in dry_sib.targets if t.op == "DELETE-PENDING" and t.is_dir}
+            self.assertEqual({(home / ".codex" / "skills" / "human-sync-gate").resolve()}, sib_dirs)
+            self.assertNotIn((home / ".codex" / "skills").resolve(), sib_dirs)
+
+            # User moves sibling away before apply -> skills/ would now become prunable -> MUST abort PLAN-STALE!
+            sibling.unlink()
+            sibling.parent.rmdir()
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(
+                    REPO_ROOT, home, tools=["codex"], expect_plan=dry_sib.plan_digest, confirm_delete=True, stamp="2026-12-19"
+                )
+            self.assertTrue(global_skill.is_file(), "Must not delete file when prunable dir set drifted")
+            self.assertTrue((home / ".codex" / "skills").is_dir())
+
+            # Reverse drift: preview includes skills/ as prunable, then sibling is added before apply -> MUST abort PLAN-STALE!
+            dry_prunable = sp.update_managed(REPO_ROOT, home, tools=["codex"], dry_run=True, stamp="2026-12-19")
+            self.assertIn(
+                (home / ".codex" / "skills").resolve(),
+                {t.path for t in dry_prunable.targets if t.op == "DELETE-PENDING" and t.is_dir},
+            )
+            sibling.parent.mkdir(parents=True)
+            sibling.write_text("# Added after preview\n", encoding="utf-8")
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(
+                    REPO_ROOT, home, tools=["codex"], expect_plan=dry_prunable.plan_digest, confirm_delete=True, stamp="2026-12-19"
+                )
+            self.assertTrue(global_skill.is_file())
+            self.assertTrue(sibling.is_file())
+
+            # 7. 3A status check: 1 customized retired SKILL.md + 1 updatable rule MUST return NEEDS-CONFIRM (never CLEAN!).
+            src_v = self._make_fake_source(base / "repo_3a")
+            tmpl_501 = dict((v, t) for v, _, _, _, t in sp.HISTORICAL_TEMPLATES)["501c7f0"]
+            codex_md = home / ".codex" / "AGENTS.md"
+            codex_md.write_bytes(
+                sp._render_legacy_global_block(tmpl_501, src_v.as_posix(), "2026-12-17", handoff_dir=None, handoff_style="aad18f0").encode("utf-8")
+                + b"\n"
+            )
+            global_skill.write_bytes(edited_skill)
+            dry_3a = sp.update_managed(src_v, home, tools=["codex"], dry_run=True, stamp="2026-12-19")
+            self.assertEqual("NEEDS-CONFIRM", dry_3a.status)
+            self.assertTrue(any(a.op == "SKIP" and "USER-MODIFIED" in a.detail and str(global_skill) == a.path for a in dry_3a.actions))
+            self.assertTrue(any(a.op == "UPDATE" and str(codex_md) == a.path for a in dry_3a.actions))
+            self.assertEqual(edited_skill, global_skill.read_bytes())
+
+    def test_fork2a_legacy_full_prefix_migration_second_update_and_2b_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            home.mkdir()
+            src = self._make_fake_source(base / "repo")
+            tmpl_501 = dict((v, t) for v, _, _, _, t in sp.HISTORICAL_TEMPLATES)["501c7f0"]
+
+            # 1. Legacy 501c7f0 full file with customized rule 6 + custom footer + UTF-8 BOM + CRLF.
+            proj1 = base / "proj_legacy_ok"
+            proj1.mkdir()
+            legacy_full_text = sp._render_legacy_project_full(tmpl_501, src.as_posix(), "2026-12-17", format_cmd=True)
+            legacy_custom_rule6 = legacy_full_text.replace(
+                "<按当前项目替换为真实构建 / 单测 / lint 命令>", "`npm test && npm run lint`"
+            ).replace(
+                "\n\n<!-- fl-ai-universal:full",
+                "\n\n## Project Extra\nKeep this exact footer.\n\n<!-- fl-ai-universal:full",
+            )
+            raw_bom_crlf = (sp.UTF8_BOM + legacy_custom_rule6.replace("\n", "\r\n")).encode("utf-8")
+            (proj1 / "AGENTS.md").write_bytes(raw_bom_crlf)
+
+            r1 = sp.update_managed(src, home, target_root=proj1, include_global=False, stamp="2026-12-19")
+            self.assertEqual("CLEAN", r1.status)
+            after1_bytes = (proj1 / "AGENTS.md").read_bytes()
+            self.assertTrue(after1_bytes.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM must be preserved")
+            after1 = after1_bytes.decode("utf-8")
+            self.assertIn("scope: project-full", after1)
+            self.assertIn("`npm test && npm run lint`", after1)
+            self.assertIn("## Project Extra\r\nKeep this exact footer.", after1)
+
+            # Second update when template changes again MUST hit managed block first (NOT legacy full branch!).
+            (src / "templates" / "AGENTS.md").write_text(
+                (src / "templates" / "AGENTS.md").read_text(encoding="utf-8").replace("已获批准不再追问；", "已获批准不再追问（二版）；"),
+                encoding="utf-8",
+            )
+            r2 = sp.update_managed(src, home, target_root=proj1, include_global=False, stamp="2026-12-20")
+            self.assertEqual("CLEAN", r2.status)
+            after2 = (proj1 / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("已获批准不再追问（二版）", after2)
+            self.assertIn("`npm test && npm run lint`", after2)
+            self.assertIn("Keep this exact footer.", after2)
+
+            # 2. Fallback 2B: editing even 1 word inside rules 1..5 of legacy full -> SKIP, zero writes!
+            proj2 = base / "proj_legacy_edited_r3"
+            proj2.mkdir()
+            edited_r3 = legacy_custom_rule6.replace("不做目标外重构", "不做任何重构").encode("utf-8")
+            (proj2 / "AGENTS.md").write_bytes(edited_r3)
+            r_mod = sp.update_managed(src, home, target_root=proj2, include_global=False, stamp="2026-12-19")
+            self.assertEqual("NEEDS-CONFIRM", r_mod.status)
+            self.assertEqual(edited_r3, (proj2 / "AGENTS.md").read_bytes())
+
+            # 3. No full marker + identical rules 1..5 prefix + custom rule 6 -> NEVER taken over (zero writes)!
+            proj3 = base / "proj_no_marker"
+            proj3.mkdir()
+            no_marker = legacy_custom_rule6.split("\n\n<!-- fl-ai-universal:full")[0].encode("utf-8") + b"\n"
+            (proj3 / "AGENTS.md").write_bytes(no_marker)
+            r_nomark = sp.update_managed(src, home, target_root=proj3, include_global=False, stamp="2026-12-19")
+            self.assertEqual("UP-TO-DATE", r_nomark.status)
+            self.assertEqual(no_marker, (proj3 / "AGENTS.md").read_bytes())
+
+            # 4. 100% untouched markerless raw official template copy -> upgrades cleanly!
+            proj4 = base / "proj_raw_copy"
+            proj4.mkdir()
+            raw_copy = sp._render_template_paths(tmpl_501, "<fl-ai-universal>", format_cmd=True).encode("utf-8")
+            (proj4 / "AGENTS.md").write_bytes(raw_copy)
+            r_raw = sp.update_managed(src, home, target_root=proj4, include_global=False, stamp="2026-12-19")
+            self.assertEqual("CLEAN", r_raw.status)
+            self.assertIn("mode: portable", (proj4 / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_antigravity_per_file_authority_outer_user_rules_and_handoff_purity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir(parents=True)
+            src = self._make_fake_source(base / "repo")
+
+            sp.setup_global(src, home, tools=["antigravity", "codex"], stamp="2026-12-10")
+            plugin_dir = home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            ag_manifest = plugin_dir / "plugin.json"
+            ag_rules = plugin_dir / "rules" / "AGENTS.md"
+            codex_rules = home / ".codex" / "AGENTS.md"
+
+            # 1. Reformat plugin.json whitespace (still equal dict) & append user rules outside Antigravity managed block.
+            compact_manifest = sp.json.dumps(sp._official_antigravity_manifest_dict(), ensure_ascii=False).encode("utf-8") + b"\n"
+            ag_manifest.write_bytes(compact_manifest)
+            user_tail = b"\n## My Extra Antigravity Rules\nAlways keep this.\n"
+            ag_rules.write_bytes(ag_rules.read_bytes() + user_tail)
+
+            # Update template -> updates ONLY inside managed block, preserves user_tail & compact plugin.json!
+            (src / "templates" / "AGENTS.md").write_text(
+                (src / "templates" / "AGENTS.md").read_text(encoding="utf-8").replace("已获批准不再追问；", "已获批准不再追问（AG更新）；"),
+                encoding="utf-8",
+            )
+            res = sp.update_managed(src, home, stamp="2026-12-19")
+            self.assertEqual("CLEAN", res.status)
+            self.assertEqual(compact_manifest, ag_manifest.read_bytes(), "Equal-dict plugin.json must not be reformatted")
+            self.assertTrue(ag_rules.read_bytes().endswith(user_tail))
+            self.assertIn("AG更新", ag_rules.read_text(encoding="utf-8"))
+            self.assertFalse((home / ".claude" / "CLAUDE.md").exists(), "--update must not install into absent Claude")
+
+            # 2. --remove-global strips ONLY managed block from Antigravity rules/AGENTS.md and preserves user_tail!
+            rm_acts, _ = sp.remove_global(home, tools=["antigravity"])
+            self.assertTrue(any(a.op == "UPDATE" and str(ag_rules) == a.path for a in rm_acts), rm_acts)
+            self.assertEqual(user_tail, ag_rules.read_bytes())
+
+            # 3. Antigravity plugin with ONLY plugin.json (rules/AGENTS.md deleted): --update must NOT recreate rules!
+            ag_rules.unlink()
+            ag_manifest.write_bytes(sp.build_antigravity_plugin_json().encode("utf-8"))
+            res_missing = sp.update_managed(src, home, tools=["antigravity"], stamp="2026-12-19")
+            self.assertEqual("UP-TO-DATE", res_missing.status)
+            self.assertFalse(ag_rules.exists(), "--update must never recreate deleted rules/AGENTS.md")
+
+            # 4. Standalone --handoff-dir sync must NOT overwrite user-modified Codex block or recreate Antigravity rules!
+            modified_codex = codex_rules.read_text(encoding="utf-8").replace("Git 边界", "我的 Git 规则").encode("utf-8")
+            codex_rules.write_bytes(modified_codex)
+            handoff_dir = base / "my-handoff"
+            h_acts, _, _ = sp.configure_handoff_standalone(src, home, handoff_dir=str(handoff_dir), stamp="2026-12-19")
+            self.assertTrue(any(a.op == "SKIP" and "USER-MODIFIED" in a.detail for a in h_acts), h_acts)
+            self.assertEqual(modified_codex, codex_rules.read_bytes())
+            self.assertFalse(ag_rules.exists())
+
+    def test_future_skill_dual_fingerprint_update_and_retire_boundaries(self) -> None:
+        fm_v1 = "---\nname: demo-skill\ndescription: v1 desc\n---"
+        fm_v2 = "---\nname: demo-skill\ndescription: v2 desc\n---"
+        body_v1 = "# Demo\n\n1. Step A.\n"
+        body_v2 = "# Demo\n\n1. Step A (v2).\n"
+
+        # 1. Pure official managed skill updates both frontmatter and body.
+        sk_v1 = sp.build_managed_skill_content(fm_v1, body_v1, mode="local", stamp="2026-12-10")
+        op, updated, _ = sp.evaluate_skill_update(sk_v1, new_frontmatter_lf=fm_v2, new_body_lf=body_v2, stamp="2026-12-19")
+        self.assertEqual("UPDATE", op)
+        assert updated is not None
+        self.assertIn("description: v2 desc", updated)
+        self.assertIn("Step A (v2).", updated)
+        # Idempotent on next day.
+        op_same, _, _ = sp.evaluate_skill_update(updated, new_frontmatter_lf=fm_v2, new_body_lf=body_v2, stamp="2026-12-20")
+        self.assertEqual("SKIP", op_same)
+
+        # 2. User edits frontmatter description AND adds outer notes -> update preserves BOTH, only updates managed body!
+        custom_fm_sk = sk_v1.replace("description: v1 desc", "description: my custom trigger") + "\n## My Notes\nKeep me.\n"
+        op2, updated2, _ = sp.evaluate_skill_update(custom_fm_sk, new_frontmatter_lf=fm_v2, new_body_lf=body_v2, stamp="2026-12-19")
+        self.assertEqual("UPDATE", op2)
+        assert updated2 is not None
+        self.assertIn("description: my custom trigger", updated2)
+        self.assertIn("Step A (v2).", updated2)
+        self.assertIn("## My Notes\nKeep me.\n", updated2)
+        # Subsequent v3 update STILL preserves user's custom frontmatter!
+        op3, updated3, _ = sp.evaluate_skill_update(
+            updated2, new_frontmatter_lf="---\nname: demo-skill\ndescription: v3 desc\n---", new_body_lf="# Demo\n\n1. Step v3.\n", stamp="2026-12-20"
+        )
+        self.assertEqual("UPDATE", op3)
+        assert updated3 is not None
+        self.assertIn("description: my custom trigger", updated3)
+        self.assertIn("Step v3.", updated3)
+
+        # 3. User edits INSIDE body block -> SKIP USER-MODIFIED!
+        edited_body = sk_v1.replace("1. Step A.", "1. My custom step.")
+        op_mod, upd_mod, detail_mod = sp.evaluate_skill_update(edited_body, new_frontmatter_lf=fm_v2, new_body_lf=body_v2, stamp="2026-12-19")
+        self.assertEqual("SKIP", op_mod)
+        self.assertIsNone(upd_mod)
+        self.assertIn("USER-MODIFIED", detail_mod)
+
+        # 4. User deleted our managed block completely, leaving only their own skill content -> untouched, never re-injected!
+        user_only_skill = "---\nname: demo-skill\ndescription: my own\n---\n\n# Completely Mine\n"
+        op_own, upd_own, _ = sp.evaluate_skill_update(user_only_skill, new_frontmatter_lf=fm_v2, new_body_lf=body_v2, stamp="2026-12-19")
+        self.assertEqual("SKIP", op_own)
+        self.assertIsNone(upd_own)
+
+        # 5. Retire rules (Fork 1B): pure official -> DELETE-PENDING; ANY customization (fm / body / outer / user-only) -> SKIP!
+        self.assertEqual("DELETE-PENDING", sp.evaluate_skill_retire(sk_v1, retired_legacy_lf_sha256=frozenset())[0])
+        self.assertEqual("SKIP", sp.evaluate_skill_retire(custom_fm_sk, retired_legacy_lf_sha256=frozenset())[0])
+        self.assertEqual("SKIP", sp.evaluate_skill_retire(edited_body, retired_legacy_lf_sha256=frozenset())[0])
+        self.assertEqual("SKIP", sp.evaluate_skill_retire(sk_v1 + "\n# User tail\n", retired_legacy_lf_sha256=frozenset())[0])
+        self.assertEqual("SKIP", sp.evaluate_skill_retire(user_only_skill, retired_legacy_lf_sha256=frozenset())[0])
+
+    def test_update_cli_rejections_moved_block_multiblock_and_lock_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            (home / ".codex").mkdir(parents=True)
+            proj = base / "proj"
+            proj.mkdir()
+
+            # 1. Invalid CLI combinations must exit 2 with zero writes.
+            bad_cmds = [
+                ["--update", "--force", "--home", str(home)],
+                ["--update", "--portable", "--home", str(home)],
+                ["--update", "--confirm-delete", "--home", str(home)],
+                ["--update", "--dry-run", "--expect-plan", "0" * 64, "--home", str(home)],
+                ["--update", "--global-tools", "none", "--home", str(home)],
+                ["--update", "--exclude-local-git", "--target", str(proj), "--home", str(home)],
+                ["--target", str(proj), "--expect-plan", "0" * 64],
+            ]
+            for extra in bad_cmds:
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"), *extra],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                )
+                self.assertEqual(2, proc.returncode, f"Expected exit 2 for {extra}, got {proc.returncode}: {proc.stdout}")
+
+            # 2. Moved valid managed block (moved to top of file) updates in place preserving bottom user rules.
+            src = self._make_fake_source(base / "repo")
+            sp.setup_global(src, home, tools=["codex"], stamp="2026-12-10")
+            codex_md = home / ".codex" / "AGENTS.md"
+            codex_md.write_text(codex_md.read_text(encoding="utf-8") + "\n# User Bottom Rules\n", encoding="utf-8")
+            (src / "templates" / "AGENTS.md").write_text(
+                (src / "templates" / "AGENTS.md").read_text(encoding="utf-8").replace("已获批准不再追问；", "已获批准不再追问（移动测试）；"),
+                encoding="utf-8",
+            )
+            res_move = sp.update_managed(src, home, tools=["codex"], stamp="2026-12-19")
+            self.assertEqual("CLEAN", res_move.status)
+            moved_text = codex_md.read_text(encoding="utf-8")
+            self.assertTrue(moved_text.startswith("<!-- fl-ai-universal:start"))
+            self.assertIn("移动测试", moved_text)
+            self.assertTrue(moved_text.endswith("\n# User Bottom Rules\n"))
+
+            # 3. Multiple managed blocks in --update -> SKIP MULTI-BLOCK, zero writes!
+            single_block = sp.build_global_managed_block((src / "templates" / "AGENTS.md").read_text(encoding="utf-8"), src.as_posix(), "2026-12-19")
+            dup_content = (single_block + "\n\n# Middle\n\n" + single_block + "\n").encode("utf-8")
+            codex_md.write_bytes(dup_content)
+            res_multi = sp.update_managed(src, home, tools=["codex"], stamp="2026-12-20")
+            self.assertEqual("NEEDS-CONFIRM", res_multi.status)
+            self.assertTrue(any(a.op == "SKIP" and "MULTI-BLOCK" in a.detail for a in res_multi.actions))
+            self.assertEqual(dup_content, codex_md.read_bytes())
+
+            # 4. CLI end-to-end --update --dry-run -> parse [PLAN-DIGEST] -> --update --expect-plan!
+            (proj / "AGENTS.md").write_bytes(
+                ("# Project\n\n" + sp._render_legacy_append_v1(REPO_ROOT.as_posix(), "2026-12-09") + "\n").encode("utf-8")
+            )
+            p_dry = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--update", "--global-tools", "none", "--target", str(proj), "--home", str(home), "--dry-run",
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+            self.assertEqual(0, p_dry.returncode, p_dry.stderr)
+            self.assertIn("[UPDATE-STATUS=CLEAN]", p_dry.stdout)
+            digest_line = [ln for ln in p_dry.stdout.splitlines() if ln.startswith("[PLAN-DIGEST=")][0]
+            digest = digest_line.split("=", 1)[1].rstrip("]")
+
+            p_apply = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--update", "--global-tools", "none", "--target", str(proj), "--home", str(home), "--expect-plan", digest,
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+            self.assertEqual(0, p_apply.returncode, p_apply.stderr)
+            self.assertIn("[UPDATE-STATUS=CLEAN]", p_apply.stdout)
+            self.assertNotIn("人脑防黑盒双路口", (proj / "AGENTS.md").read_text(encoding="utf-8"))
+
+            # Reusing the stale digest now must exit 2 with [PLAN-STALE].
+            p_stale = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "setup_project.py"),
+                    "--update", "--global-tools", "none", "--target", str(proj), "--home", str(home), "--expect-plan", digest,
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+            self.assertEqual(2, p_stale.returncode)
+            self.assertIn("[PLAN-STALE]", p_stale.stderr)
+
+    def test_legacy_antigravity_full_migration_multiblock_edited_second_and_lock_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".codex").mkdir(parents=True)
+            src = self._make_fake_source(base / "repo")
+            tmpl_501 = dict((v, t) for v, _, _, _, t in sp.HISTORICAL_TEMPLATES)["501c7f0"]
+
+            # 1. Untouched legacy Antigravity rules/AGENTS.md (fl-ai-universal:full) migrates cleanly; customized one skips!
+            plugin_dir = home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            (plugin_dir / "rules").mkdir(parents=True)
+            (plugin_dir / "plugin.json").write_text(sp.build_antigravity_plugin_json(), encoding="utf-8")
+            ag_rules = plugin_dir / "rules" / "AGENTS.md"
+            legacy_ag = sp._render_legacy_global_plugin_full(
+                tmpl_501, src.as_posix(), "2026-12-17", handoff_dir=None, handoff_style="aad18f0"
+            )
+            custom_ag = (legacy_ag + "\n# User appended rule\n").encode("utf-8")
+            ag_rules.write_bytes(custom_ag)
+            res_ag_custom = sp.update_managed(src, home, tools=["antigravity"], stamp="2026-12-19")
+            self.assertEqual("NEEDS-CONFIRM", res_ag_custom.status)
+            self.assertEqual(custom_ag, ag_rules.read_bytes())
+
+            ag_rules.write_bytes(legacy_ag.encode("utf-8"))
+            res_ag_ok = sp.update_managed(src, home, tools=["antigravity"], stamp="2026-12-19")
+            self.assertEqual("CLEAN", res_ag_ok.status)
+            self.assertIn("fl-ai-universal:start | scope: global", ag_rules.read_text(encoding="utf-8"))
+            self.assertIn("sha256:", ag_rules.read_text(encoding="utf-8"))
+
+            # 2. Multi-block under --global where block 2 was edited by user -> SKIP USER-MODIFIED, block 2 NOT deleted!
+            cur_tmpl = (src / "templates" / "AGENTS.md").read_text(encoding="utf-8")
+            valid_block = sp.build_global_managed_block(cur_tmpl, src.as_posix(), "2026-12-10")
+            edited_block2 = valid_block.replace("实跑举证", "我的验证规范")
+            codex_md = home / ".codex" / "AGENTS.md"
+            two_blocks = (valid_block + "\n\n# Mid\n\n" + edited_block2 + "\n").encode("utf-8")
+            codex_md.write_bytes(two_blocks)
+            acts_g, _ = sp.setup_global(src, home, tools=["codex"], stamp="2026-12-19")
+            self.assertEqual(["SKIP"], [a.op for a in acts_g])
+            self.assertIn("USER-MODIFIED", acts_g[0].detail)
+            self.assertEqual(two_blocks, codex_md.read_bytes())
+
+            # 3. Cross-process exclusive target lock serializes two concurrent writers cleanly.
+            codex_md.write_bytes(
+                sp._render_legacy_global_block(tmpl_501, src.as_posix(), "2026-12-17", handoff_dir=None, handoff_style="aad18f0").encode("utf-8")
+                + b"\n"
+            )
+            lock_holder_code = "\n".join(
+                [
+                    "import pathlib, sys, time",
+                    f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})",
+                    "import setup_project as sp",
+                    f"home = pathlib.Path({str(home)!r}).resolve()",
+                    f"target = pathlib.Path({str(codex_md)!r}).resolve()",
+                    "with sp._acquire_target_locks(home, [target]):",
+                    "    print('LOCKED', flush=True)",
+                    "    time.sleep(0.4)",
+                ]
+            )
+            import time as _time
+            with subprocess.Popen(
+                [sys.executable, "-B", "-X", "utf8", "-c", lock_holder_code],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            ) as holder:
+                assert holder.stdout is not None and holder.stderr is not None
+                line = holder.stdout.readline().strip()
+                if line != "LOCKED":
+                    self.fail(f"Expected LOCKED from lock holder, got {line!r}; stderr={holder.stderr.read()!r}")
+                t0 = _time.monotonic()
+                res_locked = sp.update_managed(src, home, tools=["codex"], stamp="2026-12-19")
+                elapsed = _time.monotonic() - t0
+                holder.wait(timeout=10)
+                self.assertEqual(0, holder.returncode, holder.stderr.read())
+                self.assertEqual("CLEAN", res_locked.status)
+                self.assertGreaterEqual(elapsed, 0.25, "update_managed must block until external lock holder releases")
+            self.assertIn("sha256:", codex_md.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

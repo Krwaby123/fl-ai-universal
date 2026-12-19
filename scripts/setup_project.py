@@ -16,6 +16,7 @@ B. Opt-in global mode (--global / --remove-global):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -26,6 +27,12 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Iterator
+
+if sys.platform.startswith("win"):
+    import msvcrt
+else:
+    import fcntl
 
 # Never emit .pyc/__pycache__ side effects while importing the shared probe helper.
 sys.dont_write_bytecode = True
@@ -57,18 +64,139 @@ if sys.platform.startswith("win"):
                 pass
 
 REPO_NAME = "fl-ai-universal"
+UTF8_BOM = "\ufeff"
 FULL_MARKER_PREFIX = "<!-- fl-ai-universal:full"
 FULL_MARKER_LINE_RE = re.compile(r"^<!--\s*fl-ai-universal:full\b[^\r\n]*-->[ \t]*$")
+FULL_MARKER_STRICT_RE = re.compile(
+    r"^<!--\s*fl-ai-universal:full\s*\|\s*(?:scope:\s*(global)\s*\|\s*)?"
+    r"source:\s*fl-ai-universal\s*\|\s*date:\s*(\d{4}-\d{2}-\d{2})\s*-->[ \t]*$"
+)
 MANAGED_START_LINE_RE = re.compile(r"^<!--\s*fl-ai-universal:start\b[^\r\n]*-->[ \t]*$")
+MANAGED_START_INNER_RE = re.compile(r"^<!--\s*fl-ai-universal:start\s*\|([^\r\n]+?)-->[ \t]*$")
 MANAGED_END_LINE_RE = re.compile(r"^<!--\s*fl-ai-universal:end\s*-->[ \t]*$")
+MANAGED_END_LOOSE_RE = re.compile(r"^<!--\s*fl-ai-universal:end\b[^\r\n]*-->[ \t]*$")
 GLOBAL_SCOPE_RE = re.compile(r"(?:^|[|\s])scope\s*:\s*global(?=$|[|\s]|-->)")
 FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-MANAGED_BLOCK_RE = re.compile(
-    r"^<!--\s*fl-ai-universal:start\b[^\r\n]*-->[ \t]*\r?\n.*?^<!--\s*fl-ai-universal:end\s*-->[ \t]*$",
-    re.DOTALL | re.MULTILINE,
-)
-DATE_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+DATE_VALUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEADER_KEY_RE = re.compile(r"^[a-z0-9_]+$")
+KNOWN_MANAGED_SCOPES = frozenset({"global", "project", "project-full", "skill"})
+VALID_MODES = frozenset({"local", "portable"})
+RULE6_PREFIX = "6. **本项目构建与测试命令**"
 TEMPLATE_REL_PATH = Path("templates") / "AGENTS.md"
+LOCK_REL_DIR = Path(".config") / REPO_NAME / "locks"
+
+# Exact historical templates ever released (LF-normalized) for strict single-tuple forward-replay verification.
+# Tuple entries: (version_id, supports_global, has_rule6_split, uses_format_cmd_path, template_lf)
+HISTORICAL_TEMPLATES: tuple[tuple[str, bool, bool, bool, str], ...] = (
+    (
+        "4570308",
+        False,
+        True,
+        False,
+        "# AGENTS.md（全领域通用极简模板）\n\n"
+        "> 将本文件复制到任意新项目、空项目、游戏项目或工具仓根目录即可使用。\n"
+        "> 设计原则：**能由脚本/测试/linter 机械强制的规矩，不要写进文档靠 AI 自觉；本文件只保留程序无法替代的通用红线与关键命令入口。**\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与存量区分**：严控改动范围，不做当前目标之外的重构；调整存量他人旧逻辑时审慎保留回退线索，自写新代码直接保持干净不留废弃注释。\n"
+        "4. **不可逆与外部副作用先确认**：涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动（跨仓通用）**：查看当前工作区变动或跨模型交接复审时，统一执行 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（只读不碰暂存区、12 KB 硬封顶、自动过滤噪声并在大文件处熔断保留 hunk 索引），不要裸跑全量 `git diff` 或盲读超大文件。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "c79a146",
+        False,
+        False,
+        False,
+        "# AGENTS.md（全领域通用极简模板）\n\n"
+        "> 将本文件复制到任意新项目、空项目、游戏项目或工具仓根目录即可使用。\n"
+        "> 设计原则：**能由脚本/测试/linter 机械强制的规矩，不要写进文档靠 AI 自觉；本文件只保留程序无法替代的通用红线与关键命令入口。**\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与存量区分**：严控改动范围，不做当前目标之外的重构；调整存量他人旧逻辑时审慎保留回退线索，自写新代码直接保持干净不留废弃注释。\n"
+        "4. **不可逆与外部副作用先确认**：涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动（跨仓通用）**：查看当前工作区变动或跨模型交接复审时，统一执行 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（只读不碰暂存区、12 KB 硬封顶、自动过滤噪声并在大文件处熔断保留 hunk 索引），不要裸跑全量 `git diff` 或盲读超大文件。\n"
+        "6. **人脑防黑盒双路口（零额外复盘）**：非微小改动开工前，先用 ≤30 行纯人话给负责人拍板「核心数据结构/状态流转/3 条底线」（零代码类名）并用选择题确认 1～2 个契约点；任务收尾交测/封单前，严禁写长篇总结，直接弹出 1～2 道一键点选防盲区场景题（答错 2 句纠偏）并自动刷新项目速记卡。\n"
+        "7. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "3eea59b",
+        False,
+        False,
+        False,
+        "# AGENTS.md（全领域通用极简模板）\n\n"
+        "> 将本文件复制到任意新项目、空项目、游戏项目或工具仓根目录即可使用。\n"
+        "> 设计原则：**能由脚本/测试/linter 机械强制的规矩，不要写进文档靠 AI 自觉；本文件只保留程序无法替代的通用红线与关键命令入口。**\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与存量区分**：严控改动范围，不做当前目标之外的重构；调整存量他人旧逻辑时审慎保留回退线索，自写新代码直接保持干净不留废弃注释。\n"
+        "4. **不可逆与外部副作用先确认**：涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动与按需多模型联调（跨仓通用）**：查看当前工作区变动或跨模型复审统一执行 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（只读不碰暂存区、12 KB 硬封顶，禁裸跑全量 `git diff` 或盲读超大文件）；仅在进入多模型协同评审/编码接力时按需读取 `<fl-ai-universal>/multi-agent.md`（日常单模型小改不预读）。\n"
+        "6. **人脑防黑盒双路口（零额外复盘）**：非微小改动开工前，先用 ≤30 行纯人话给负责人拍板「核心数据结构/状态流转/3 条底线」（零代码类名）并用选择题确认 1～2 个契约点；任务收尾交测/封单前，严禁写长篇总结，直接弹出 1～2 道一键点选防盲区场景题（答错 2 句纠偏）并自动刷新项目速记卡。\n"
+        "7. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "34c3f92",
+        True,
+        True,
+        True,
+        "# AGENTS.md（全领域通用极简模板）\n\n"
+        "> 将本文件复制到任意新项目、空项目、游戏项目或工具仓根目录即可使用。\n"
+        "> 设计原则：**能由脚本/测试/linter 机械强制的规矩，不要写进文档靠 AI 自觉；本文件只保留程序无法替代的通用红线与关键命令入口。**\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与存量区分**：严控改动范围，不做当前目标之外的重构；调整存量他人旧逻辑时审慎保留回退线索，自写新代码直接保持干净不留废弃注释。\n"
+        "4. **不可逆与外部副作用先确认**：涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动与按需多模型联调（跨仓通用）**：查看当前工作区变动或跨模型复审统一执行 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（严格只读不碰暂存区、12 KB 字节硬封顶；非 Git 文件夹自动降级为只读最近修改清单，坏仓报错不误判 Clean，禁裸跑全量 `git diff` 或盲读超大文件）；仅在进入多模型协同评审/编码接力时按需读取 `<fl-ai-universal>/multi-agent.md`（日常单模型小改不预读）。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "5c4ea2f",
+        True,
+        True,
+        True,
+        "# AGENTS.md（全领域通用极简模板）\n\n"
+        "> 复制到任意项目根目录即可使用。能由脚本/测试/linter 机械强制的规矩不写进文档，这里只留程序替代不了的红线与关键命令入口。\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与临时文件**：只改当前目标范围，不做目标外重构；调整他人存量旧逻辑留回退线索，自写新代码保持干净不留废弃注释。临时文件依次放宿主指定的会话临时目录、`%TEMP%/ai-scratch/<项目名>/`（POSIX `/tmp/ai-scratch/<项目名>/`），仅沙箱禁止仓外写入时用仓内 `.ai-scratch/`（不为此改 `.gitignore`）；收尾只删本会话自建的临时项（不算第 4 条的不可逆删除，严禁整根或通配删除 `ai-scratch` 与 `%TEMP%`），并用 `git status --short` 确认无杂文件。\n"
+        "4. **不可逆与外部副作用先确认**：涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（只读、12 KB 封顶，只确认范围时加 `--stat`），禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审/接力时按需读 `<fl-ai-universal>/multi-agent.md`。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "501c7f0",
+        True,
+        True,
+        True,
+        "# AGENTS.md（全领域通用极简模板）\n\n"
+        "> 复制到任意项目根目录即可使用。能由脚本/测试/linter 机械强制的规矩不写进文档，这里只留程序替代不了的红线与关键命令入口。\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与临时文件**：只改当前目标范围，不做目标外重构；调整他人存量旧逻辑留回退线索，自写新代码保持干净不留废弃注释。临时文件依次放宿主指定的会话临时目录、`%TEMP%/ai-scratch/<项目名>/`（POSIX `/tmp/ai-scratch/<项目名>/`），仅沙箱禁止仓外写入时用仓内 `.ai-scratch/`（不为此改 `.gitignore`）；收尾只删本会话自建的临时项（不算第 4 条的不可逆删除，严禁整根或通配删除 `ai-scratch` 与 `%TEMP%`），并用 `git status --short` 确认无杂文件。\n"
+        "4. **动手前复述与先确认**：中大型改动先用自己的话复述（≤5 行）问题、目标、前提与不做范围，涉及数据/状态再列状态流转与 3 条底线，已获批准不再追问；涉及不可逆删除、改动共享/线上环境配置、或执行会产生外部业务副作用的脚本/任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（只读、12 KB 封顶，只确认范围时加 `--stat`），禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审/接力时按需读 `<fl-ai-universal>/multi-agent.md`。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "aad18f0",
+        True,
+        True,
+        True,
+        "# AGENTS.md\n\n"
+        "> 能由脚本、测试、linter 强制的规矩不写进来，这里只留程序替代不了的红线与命令入口。\n\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与临时文件**：只改当前目标范围，不做目标外重构；调整他人存量旧逻辑留回退线索，自写新代码保持干净不留废弃注释。临时文件依次放宿主指定的会话临时目录、系统临时目录下的 `ai-scratch/<项目名>/`，仅沙箱禁止仓外写入时用仓内 `.ai-scratch/`，不为此改 `.gitignore`；收尾只删本会话自建的临时项，无需按第 4 条确认，严禁整根或通配删除 `ai-scratch` 与系统临时目录，并用 `git status --short` 确认无杂文件。\n"
+        "4. **动手前复述与先确认**：中大型改动先用自己的话在 5 行内复述问题、目标、前提与不做范围，涉及数据/状态再列状态流转与 3 条底线，已获批准不再追问；不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`，只确认范围时加 `--stat`；禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审或接力时按需读 `<fl-ai-universal>/multi-agent.md`。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+)
+
+HISTORICAL_HANDOFF_SUFFIX_STYLES = ("da287a5", "aad18f0")
 
 # Retired human-sync-gate skill (folded into AGENTS.md): LF-normalized SHA-256 of every official
 # release, frozen so upgrades and uninstalls can still clean up official copies without the source file.
@@ -250,20 +378,102 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
                 pass
 
 
+def _mode_from_source_ref(source_ref: str) -> str:
+    return "portable" if source_ref == f"<{REPO_NAME}>" else "local"
+
+
+def _split_bom(text: str) -> tuple[str, str]:
+    if text.startswith(UTF8_BOM):
+        return UTF8_BOM, text[1:]
+    return "", text
+
+
+def _detect_span_eol(span_text: str, fallback_text: str = "") -> str:
+    if "\r\n" in span_text:
+        return "\r\n"
+    if "\n" in span_text:
+        return "\n"
+    if "\r\n" in fallback_text and "\n" not in fallback_text.replace("\r\n", ""):
+        return "\r\n"
+    return "\n"
+
+
+def _apply_eol(lf_text: str, eol: str) -> str:
+    return lf_text.replace("\n", "\r\n") if eol == "\r\n" else lf_text
+
+
+def _compute_block_sha256(scope: str, mode: str, body_lf: str) -> str:
+    """128-bit truncated SHA-256 change-detector binding scope, mode, and exact LF body."""
+    payload = f"{scope}|{mode}\n{body_lf}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def _compute_skill_fm_sha256(frontmatter_lf: str) -> str:
+    """128-bit truncated SHA-256 change-detector for a SKILL.md YAML frontmatter block."""
+    payload = f"skill-fm\n{frontmatter_lf}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def _wrap_managed_block(
+    scope: str,
+    mode: str,
+    stamp: str,
+    body_lf: str,
+    *,
+    fm_sha256: str | None = None,
+) -> str:
+    if not body_lf.endswith("\n"):
+        body_lf = body_lf + "\n"
+    digest = _compute_block_sha256(scope, mode, body_lf)
+    header = (
+        f"<!-- fl-ai-universal:start | scope: {scope} | source: {REPO_NAME} | "
+        f"mode: {mode} | date: {stamp} | sha256: {digest}"
+    )
+    if fm_sha256 is not None:
+        header += f" | fm_sha256: {fm_sha256}"
+    header += " -->"
+    return f"{header}\n{body_lf}<!-- fl-ai-universal:end -->"
+
+
+def _render_template_paths(template_lf: str, source_ref: str, *, format_cmd: bool = True) -> str:
+    if format_cmd:
+        safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
+        multi_agent_ref = _format_cmd_path(f"{source_ref}/multi-agent.md")
+        rendered = template_lf.replace("<fl-ai-universal>/scripts/safe_diff.py", safe_diff_ref)
+        rendered = rendered.replace("<fl-ai-universal>/multi-agent.md", multi_agent_ref)
+        return rendered.replace("<fl-ai-universal>", source_ref)
+    return template_lf.replace("<fl-ai-universal>", source_ref)
+
+
+def _split_template_at_rule6(template_text: str) -> tuple[str, str]:
+    lf = template_text.replace("\r\n", "\n")
+    marker = f"\n{RULE6_PREFIX}"
+    idx = lf.find(marker)
+    if idx == -1:
+        raise ValueError(f"Template missing '{RULE6_PREFIX}' boundary.")
+    return lf[: idx + 1], lf[idx + 1 :].rstrip("\n")
+
+
+def build_project_full_managed_block(template_text: str, source_ref: str, stamp: str) -> str:
+    prefix_lf, _ = _split_template_at_rule6(template_text)
+    rendered_prefix = _render_template_paths(prefix_lf, source_ref, format_cmd=True)
+    return _wrap_managed_block("project-full", _mode_from_source_ref(source_ref), stamp, rendered_prefix)
+
+
 def build_full_agents_content(template_text: str, source_ref: str, stamp: str) -> str:
-    safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
-    multi_agent_ref = _format_cmd_path(f"{source_ref}/multi-agent.md")
-    body = template_text.replace("<fl-ai-universal>/scripts/safe_diff.py", safe_diff_ref)
-    body = body.replace("<fl-ai-universal>/multi-agent.md", multi_agent_ref)
-    body = body.replace("<fl-ai-universal>", source_ref).rstrip("\r\n")
-    return f"{body}\n\n<!-- fl-ai-universal:full | source: {REPO_NAME} | date: {stamp} -->\n"
+    _, rest_lf = _split_template_at_rule6(template_text)
+    managed_prefix = build_project_full_managed_block(template_text, source_ref, stamp)
+    return (
+        f"{managed_prefix}\n"
+        f"{rest_lf}\n\n"
+        f"<!-- fl-ai-universal:full | source: {REPO_NAME} | date: {stamp} -->\n"
+    )
 
 
 def build_append_agents_block(source_ref: str, stamp: str) -> str:
     safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
     multi_agent_ref = _format_cmd_path(f"{source_ref}/multi-agent.md")
-    return (
-        f"<!-- fl-ai-universal:start | source: {REPO_NAME} | date: {stamp} -->\n"
+    body_lf = (
         "---\n\n"
         f"## {REPO_NAME} 接入补充（{stamp} · 来自 {REPO_NAME}）\n\n"
         f"1. **省上下文看改动**：查看当前工作区改动或跨模型复审统一执行 "
@@ -271,8 +481,8 @@ def build_append_agents_block(source_ref: str, stamp: str) -> str:
         "（严格只读不碰暂存区、12 KB 字节硬封顶；非 Git 目录自动降级为只读最近修改清单，坏仓报错不误判 Clean）。\n"
         f"2. **多模型协同联调（按需读取）**：仅进入多模型评审/编码接力时按需读取 "
         f"`{multi_agent_ref}`（日常单模型小改不预读）。\n"
-        "<!-- fl-ai-universal:end -->"
     )
+    return _wrap_managed_block("project", _mode_from_source_ref(source_ref), stamp, body_lf)
 
 
 def build_global_rules_body(
@@ -280,6 +490,7 @@ def build_global_rules_body(
     source_ref: str,
     *,
     handoff_dir: str | None = None,
+    handoff_style: str = "aad18f0",
 ) -> str:
     """Derive global user-level rules from AGENTS.md with project-overrides-global precedence."""
     safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
@@ -289,7 +500,7 @@ def build_global_rules_body(
     for raw_line in template_text.splitlines():
         if raw_line.startswith("# ") or raw_line.startswith("> "):
             continue
-        if raw_line.startswith("6. **本项目构建与测试命令**"):
+        if raw_line.startswith(RULE6_PREFIX):
             lines.append(
                 "6. **项目规则优先**：具体项目的构建/测试命令及特殊协作流程以项目内 `AGENTS.md` 或 `README.md` 为准；"
                 "若项目明确约定与本全局底线冲突，以项目规则为准。"
@@ -300,10 +511,16 @@ def build_global_rules_body(
         line = line.replace("<fl-ai-universal>", source_ref)
         if handoff_dir and raw_line.startswith("5. "):
             handoff_dir_ref = _format_cmd_path(handoff_dir)
-            suffix = (
-                f"；本机仓外交接目录 `{handoff_dir_ref}`，"
-                f"仅明确交接或评审时用 `python -X utf8 {handoff_script_ref}` 读写，日常不碰。"
-            )
+            if handoff_style == "da287a5":
+                suffix = (
+                    f"；本机仓外交接目录：`{handoff_dir_ref}`"
+                    f"（仅明确交接/评审时通过 `python -X utf8 {handoff_script_ref}` 读写，日常不碰）。"
+                )
+            else:
+                suffix = (
+                    f"；本机仓外交接目录 `{handoff_dir_ref}`，"
+                    f"仅明确交接或评审时用 `python -X utf8 {handoff_script_ref}` 读写，日常不碰。"
+                )
             line = (line[:-1] + suffix) if line.endswith("。") else (line + suffix)
         lines.append(line)
     while lines and not lines[0].strip():
@@ -313,7 +530,7 @@ def build_global_rules_body(
     return "\n".join(lines)
 
 
-def build_global_plugin_agents_content(
+def build_global_plugin_managed_block(
     template_text: str,
     source_ref: str,
     stamp: str,
@@ -321,11 +538,18 @@ def build_global_plugin_agents_content(
     handoff_dir: str | None = None,
 ) -> str:
     body = build_global_rules_body(template_text, source_ref, handoff_dir=handoff_dir)
-    return (
-        f"# {REPO_NAME} 全局通用底线\n\n"
-        f"{body}\n\n"
-        f"<!-- fl-ai-universal:full | scope: global | source: {REPO_NAME} | date: {stamp} -->\n"
-    )
+    inner_lf = f"# {REPO_NAME} 全局通用底线\n\n{body}\n"
+    return _wrap_managed_block("global", _mode_from_source_ref(source_ref), stamp, inner_lf)
+
+
+def build_global_plugin_agents_content(
+    template_text: str,
+    source_ref: str,
+    stamp: str,
+    *,
+    handoff_dir: str | None = None,
+) -> str:
+    return build_global_plugin_managed_block(template_text, source_ref, stamp, handoff_dir=handoff_dir) + "\n"
 
 
 def build_global_managed_block(
@@ -336,12 +560,23 @@ def build_global_managed_block(
     handoff_dir: str | None = None,
 ) -> str:
     body = build_global_rules_body(template_text, source_ref, handoff_dir=handoff_dir)
-    return (
-        f"<!-- fl-ai-universal:start | scope: global | source: {REPO_NAME} | date: {stamp} -->\n"
-        f"## {REPO_NAME} 全局通用底线（{stamp} · 来自 {REPO_NAME}）\n\n"
-        f"{body}\n"
-        "<!-- fl-ai-universal:end -->"
-    )
+    inner_lf = f"## {REPO_NAME} 全局通用底线（{stamp} · 来自 {REPO_NAME}）\n\n{body}\n"
+    return _wrap_managed_block("global", _mode_from_source_ref(source_ref), stamp, inner_lf)
+
+
+def build_managed_skill_content(
+    frontmatter_lf: str,
+    body_lf: str,
+    *,
+    mode: str = "local",
+    stamp: str,
+    fm_sha256_override: str | None = None,
+) -> str:
+    """Build a managed SKILL.md with YAML frontmatter on line 1 and dual-fingerprint managed body."""
+    fm_clean = frontmatter_lf.replace("\r\n", "\n").rstrip("\n")
+    fm_digest = fm_sha256_override if fm_sha256_override is not None else _compute_skill_fm_sha256(fm_clean)
+    body_block = _wrap_managed_block("skill", mode, stamp, body_lf.replace("\r\n", "\n"), fm_sha256=fm_digest)
+    return f"{fm_clean}\n\n{body_block}\n"
 
 
 def _official_antigravity_manifest_dict() -> dict[str, str]:
@@ -358,13 +593,123 @@ def build_antigravity_plugin_json() -> str:
 
 
 @dataclass(frozen=True)
+class ParsedStartHeader:
+    scope: str
+    source: str | None
+    mode: str | None
+    date_str: str | None
+    sha256: str | None
+    fm_sha256: str | None
+    is_legacy: bool
+    error: str | None
+
+
+@dataclass(frozen=True)
 class ManagedBlockSpan:
     start: int
+    body_start: int
+    body_end: int
     end_no_eol: int
     end_with_eol: int
     start_line: int
     end_line: int
     is_global: bool
+    header: ParsedStartHeader
+
+
+@dataclass(frozen=True)
+class BlockVerification:
+    ok: bool
+    mode: str | None
+    is_legacy: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class LegacyFullMatch:
+    kind: str  # "whole" | "prefix"
+    mode: str
+    prefix_end_offset: int
+    date_str: str | None
+
+
+class StalePlanError(RuntimeError):
+    """Raised when live target bytes or existence changed between preview and in-lock execution."""
+
+
+def _parse_start_header(line_no_eol: str) -> ParsedStartHeader:
+    """Strictly parse a managed block start header; unknown fields or notes on known scopes become errors."""
+    m = MANAGED_START_INNER_RE.match(line_no_eol)
+    if m is None:
+        return ParsedStartHeader("__invalid__", None, None, None, None, None, False, "Malformed fl-ai-universal start marker")
+
+    raw_segments = m.group(1).split("|")
+    fields: dict[str, str] = {}
+    parse_error: str | None = None
+    for seg in raw_segments:
+        token = seg.strip()
+        if not token or ":" not in token:
+            parse_error = f"Malformed header segment '{token}'"
+            break
+        key_raw, val_raw = token.split(":", 1)
+        key = key_raw.strip()
+        val = val_raw.strip()
+        if not HEADER_KEY_RE.match(key) or not val:
+            parse_error = f"Invalid header field '{token}'"
+            break
+        if key in fields:
+            parse_error = f"Duplicate header field '{key}'"
+            break
+        fields[key] = val
+
+    raw_scope = fields.get("scope")
+    if raw_scope is None and parse_error is not None and GLOBAL_SCOPE_RE.search(line_no_eol):
+        raw_scope = "global"
+    inferred_scope = raw_scope if raw_scope is not None else "project"
+
+    # Foreign/custom scopes (e.g. scope: global-example) are not managed by fl-ai-universal.
+    if raw_scope is not None and raw_scope not in KNOWN_MANAGED_SCOPES:
+        return ParsedStartHeader(raw_scope, fields.get("source"), fields.get("mode"), fields.get("date"), fields.get("sha256"), fields.get("fm_sha256"), False, None)
+
+    if parse_error is not None:
+        return ParsedStartHeader(inferred_scope, fields.get("source"), fields.get("mode"), fields.get("date"), fields.get("sha256"), fields.get("fm_sha256"), False, parse_error)
+
+    source = fields.get("source")
+    mode = fields.get("mode")
+    date_str = fields.get("date")
+    sha256_val = fields.get("sha256")
+    fm_sha256_val = fields.get("fm_sha256")
+
+    if sha256_val is not None:
+        allowed_keys = {"scope", "source", "mode", "date", "sha256"}
+        if inferred_scope == "skill":
+            allowed_keys.add("fm_sha256")
+        unknown = set(fields.keys()) - allowed_keys
+        if unknown:
+            err = f"Unknown header field(s): {', '.join(sorted(unknown))}"
+        elif raw_scope is None:
+            err = "Missing required 'scope' field in fingerprinted managed block"
+        elif source != REPO_NAME:
+            err = f"Unexpected source '{source}'"
+        elif mode not in VALID_MODES:
+            err = f"Invalid mode '{mode}'"
+        elif not date_str or not DATE_VALUE_RE.match(date_str):
+            err = f"Invalid date '{date_str}'"
+        elif not HEX32_RE.match(sha256_val):
+            err = "Invalid sha256 fingerprint format"
+        elif fm_sha256_val is not None and not HEX32_RE.match(fm_sha256_val):
+            err = "Invalid fm_sha256 fingerprint format"
+        else:
+            err = None
+        return ParsedStartHeader(inferred_scope, source, mode, date_str, sha256_val, fm_sha256_val, False, err)
+
+    # Legacy header without sha256: allow ONLY the exact historical shapes.
+    key_set = set(fields.keys())
+    if inferred_scope == "global" and key_set == {"scope", "source", "date"} and source == REPO_NAME and date_str and DATE_VALUE_RE.match(date_str):
+        return ParsedStartHeader("global", source, None, date_str, None, None, True, None)
+    if inferred_scope == "project" and raw_scope is None and key_set == {"source", "date"} and source == REPO_NAME and date_str and DATE_VALUE_RE.match(date_str):
+        return ParsedStartHeader("project", source, None, date_str, None, None, True, None)
+    return ParsedStartHeader(inferred_scope, source, mode, date_str, None, None, True, "Invalid or modified managed block header")
 
 
 def _read_utf8_strict(path: Path, label: str) -> str:
@@ -376,18 +721,16 @@ def _read_utf8_strict(path: Path, label: str) -> str:
         ) from exc
 
 
-def _parse_managed_blocks(raw_text: str) -> tuple[list[ManagedBlockSpan], str | None]:
-    """Parse standalone, properly paired, non-nested managed blocks outside fenced code blocks."""
-    spans: list[ManagedBlockSpan] = []
-    open_start: int | None = None
-    open_line = 0
-    open_is_global = False
+def _iter_lines_outside_fences(raw_text: str) -> tuple[list[tuple[int, int, str, str]], str | None]:
+    """Yield (lineno, offset_in_raw_text, chunk, line_no_eol) for every line outside fenced code blocks."""
+    bom, body = _split_bom(raw_text)
+    pos = len(bom)
     fence_char: str | None = None
     fence_len = 0
     fence_open_line = 0
-    pos = 0
+    out: list[tuple[int, int, str, str]] = []
 
-    for lineno, chunk in enumerate(raw_text.splitlines(keepends=True), start=1):
+    for lineno, chunk in enumerate(body.splitlines(keepends=True), start=1):
         line_no_eol = chunk.rstrip("\r\n")
         if fence_char is not None:
             stripped = line_no_eol.lstrip(" ")
@@ -413,35 +756,535 @@ def _parse_managed_blocks(raw_text: str) -> tuple[list[ManagedBlockSpan], str | 
                 pos += len(chunk)
                 continue
 
-        if MANAGED_START_LINE_RE.match(line_no_eol):
-            if open_start is not None:
-                return [], f"Nested fl-ai-universal start marker at line {lineno} (unclosed start at line {open_line})"
-            open_start = pos
-            open_line = lineno
-            open_is_global = bool(GLOBAL_SCOPE_RE.search(line_no_eol))
-        elif MANAGED_END_LINE_RE.match(line_no_eol):
-            if open_start is None:
-                return [], f"Unmatched fl-ai-universal end marker at line {lineno}"
-            spans.append(
-                ManagedBlockSpan(
-                    start=open_start,
-                    end_no_eol=pos + len(line_no_eol),
-                    end_with_eol=pos + len(chunk),
-                    start_line=open_line,
-                    end_line=lineno,
-                    is_global=open_is_global,
-                )
-            )
-            open_start = None
-            open_line = 0
-            open_is_global = False
+        out.append((lineno, pos, chunk, line_no_eol))
         pos += len(chunk)
 
     if fence_char is not None:
         return [], f"Unclosed fenced code block starting at line {fence_open_line}"
+    return out, None
+
+
+def _parse_managed_blocks(raw_text: str) -> tuple[list[ManagedBlockSpan], str | None]:
+    """Parse standalone, properly paired, non-nested managed blocks outside fenced code blocks."""
+    lines, fence_err = _iter_lines_outside_fences(raw_text)
+    if fence_err is not None:
+        return [], fence_err
+
+    spans: list[ManagedBlockSpan] = []
+    open_start: int | None = None
+    open_body_start = 0
+    open_line = 0
+    open_header: ParsedStartHeader | None = None
+
+    for lineno, pos, chunk, line_no_eol in lines:
+        if MANAGED_START_LINE_RE.match(line_no_eol):
+            if open_start is not None:
+                return [], f"Nested fl-ai-universal start marker at line {lineno} (unclosed start at line {open_line})"
+            open_start = pos
+            open_body_start = pos + len(chunk)
+            open_line = lineno
+            open_header = _parse_start_header(line_no_eol)
+        elif MANAGED_END_LINE_RE.match(line_no_eol):
+            if open_start is None or open_header is None:
+                return [], f"Unmatched fl-ai-universal end marker at line {lineno}"
+            spans.append(
+                ManagedBlockSpan(
+                    start=open_start,
+                    body_start=open_body_start,
+                    body_end=pos,
+                    end_no_eol=pos + len(line_no_eol),
+                    end_with_eol=pos + len(chunk),
+                    start_line=open_line,
+                    end_line=lineno,
+                    is_global=(open_header.scope == "global"),
+                    header=open_header,
+                )
+            )
+            open_start = None
+            open_body_start = 0
+            open_line = 0
+            open_header = None
+        elif MANAGED_END_LOOSE_RE.match(line_no_eol):
+            return [], f"Invalid fl-ai-universal end marker at line {lineno}"
+
     if open_start is not None:
         return [], f"Unclosed fl-ai-universal start marker at line {open_line}"
     return spans, None
+
+
+def _find_standalone_full_markers(raw_text: str) -> tuple[list[tuple[int, str | None, str | None, bool]], str | None]:
+    """Return list of (offset, scope_or_None, date_or_None, is_strict_valid) for standalone full markers outside fences."""
+    lines, err = _iter_lines_outside_fences(raw_text)
+    if err is not None:
+        return [], err
+    markers: list[tuple[int, str | None, str | None, bool]] = []
+    for _, pos, _, line_no_eol in lines:
+        if FULL_MARKER_LINE_RE.match(line_no_eol):
+            m = FULL_MARKER_STRICT_RE.match(line_no_eol)
+            if m is not None:
+                markers.append((pos, m.group(1), m.group(2), True))
+            else:
+                markers.append((pos, None, None, False))
+    return markers, None
+
+
+def _check_mode_coherence(scope: str, mode: str, body_lf: str) -> bool:
+    """Verify header mode agrees with path placeholders in body."""
+    if scope not in ("global", "project", "project-full"):
+        return True
+    has_portable_safe = "<fl-ai-universal>/scripts/safe_diff.py" in body_lf
+    has_portable_ma = "<fl-ai-universal>/multi-agent.md" in body_lf
+    if mode == "portable":
+        return has_portable_safe and has_portable_ma
+    return (not has_portable_safe) and (not has_portable_ma)
+
+
+def _render_legacy_append_v1(source_ref: str, stamp: str) -> str:
+    return (
+        f"<!-- fl-ai-universal:start | source: {REPO_NAME} | date: {stamp} -->\n"
+        "---\n\n"
+        f"## {REPO_NAME} 接入补充（{stamp} · 来自 {REPO_NAME}）\n\n"
+        f"1. **省上下文看改动**：查看当前工作区改动或跨模型复审统一执行 "
+        f"`python -X utf8 {source_ref}/scripts/safe_diff.py --repo .`"
+        "（只读不碰暂存区、12 KB 硬封顶，防超大文件与噪声爆上下文）。\n"
+        f"2. **多模型协同联调（按需读取）**：仅进入多模型评审/编码接力时按需读取 "
+        f"`{source_ref}/multi-agent.md`（日常单模型小改不预读）。\n"
+        "3. **人脑防黑盒双路口**：非微小改动开工前先给 ≤30 行纯人话契约卡并点选拍板，"
+        "封单前弹 1～2 道一键防盲区场景题（详见本项目 `.agents/skills/human-sync-gate/SKILL.md`）。\n"
+        "<!-- fl-ai-universal:end -->"
+    )
+
+
+def _render_legacy_append_v2(source_ref: str, stamp: str) -> str:
+    safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
+    multi_agent_ref = _format_cmd_path(f"{source_ref}/multi-agent.md")
+    return (
+        f"<!-- fl-ai-universal:start | source: {REPO_NAME} | date: {stamp} -->\n"
+        "---\n\n"
+        f"## {REPO_NAME} 接入补充（{stamp} · 来自 {REPO_NAME}）\n\n"
+        f"1. **省上下文看改动**：查看当前工作区改动或跨模型复审统一执行 "
+        f"`python -X utf8 {safe_diff_ref} --repo .`"
+        "（严格只读不碰暂存区、12 KB 字节硬封顶；非 Git 目录自动降级为只读最近修改清单，坏仓报错不误判 Clean）。\n"
+        f"2. **多模型协同联调（按需读取）**：仅进入多模型评审/编码接力时按需读取 "
+        f"`{multi_agent_ref}`（日常单模型小改不预读）。\n"
+        "<!-- fl-ai-universal:end -->"
+    )
+
+
+def _render_legacy_global_block(
+    template_lf: str,
+    source_ref: str,
+    stamp: str,
+    *,
+    handoff_dir: str | None,
+    handoff_style: str,
+) -> str:
+    body = build_global_rules_body(template_lf, source_ref, handoff_dir=handoff_dir, handoff_style=handoff_style)
+    return (
+        f"<!-- fl-ai-universal:start | scope: global | source: {REPO_NAME} | date: {stamp} -->\n"
+        f"## {REPO_NAME} 全局通用底线（{stamp} · 来自 {REPO_NAME}）\n\n"
+        f"{body}\n"
+        "<!-- fl-ai-universal:end -->"
+    )
+
+
+def _render_legacy_global_plugin_full(
+    template_lf: str,
+    source_ref: str,
+    stamp: str,
+    *,
+    handoff_dir: str | None,
+    handoff_style: str,
+) -> str:
+    body = build_global_rules_body(template_lf, source_ref, handoff_dir=handoff_dir, handoff_style=handoff_style)
+    return (
+        f"# {REPO_NAME} 全局通用底线\n\n"
+        f"{body}\n\n"
+        f"<!-- fl-ai-universal:full | scope: global | source: {REPO_NAME} | date: {stamp} -->\n"
+    )
+
+
+def _render_legacy_project_full(
+    template_lf: str,
+    source_ref: str,
+    stamp: str,
+    *,
+    format_cmd: bool,
+) -> str:
+    body = _render_template_paths(template_lf, source_ref, format_cmd=format_cmd).rstrip("\r\n")
+    return f"{body}\n\n<!-- fl-ai-universal:full | source: {REPO_NAME} | date: {stamp} -->\n"
+
+
+def _candidate_template_entries(current_template_text: str) -> list[tuple[bool, bool, bool, str]]:
+    """Return (supports_global, has_rule6_split, uses_format_cmd_path, template_lf) including current template."""
+    cur_lf = current_template_text.replace("\r\n", "\n")
+    entries: list[tuple[bool, bool, bool, str]] = [
+        (sup_g, has_r6, fmt_cmd, tmpl) for _, sup_g, has_r6, fmt_cmd, tmpl in HISTORICAL_TEMPLATES
+    ]
+    if not any(tmpl == cur_lf for _, _, _, tmpl in entries):
+        entries.append((True, f"\n{RULE6_PREFIX}" in cur_lf, True, cur_lf))
+    return entries
+
+
+def _verify_legacy_project_append_block(
+    span: ManagedBlockSpan,
+    raw_text: str,
+    current_repo_posix: str,
+) -> BlockVerification:
+    if not span.header.is_legacy or span.header.error is not None or span.header.scope != "project" or not span.header.date_str:
+        return BlockVerification(False, None, True, span.header.error or "Invalid legacy project managed block header")
+    actual_lf = raw_text[span.start : span.end_no_eol].replace("\r\n", "\n")
+    date_str = span.header.date_str
+    matched_modes: set[str] = set()
+    for mode, source_ref in (("local", current_repo_posix), ("portable", f"<{REPO_NAME}>")):
+        if actual_lf == _render_legacy_append_v1(source_ref, date_str) or actual_lf == _render_legacy_append_v2(source_ref, date_str):
+            matched_modes.add(mode)
+    if len(matched_modes) == 1:
+        return BlockVerification(True, next(iter(matched_modes)), True, "Matched historical official project block")
+    return BlockVerification(
+        False,
+        None,
+        True,
+        "Managed block content does not match any official release (user-modified or mixed paths; skipped to prevent data loss)",
+    )
+
+
+def _verify_legacy_global_block(
+    span: ManagedBlockSpan,
+    raw_text: str,
+    current_repo_posix: str,
+    current_template_text: str,
+    handoff_candidates: list[str],
+) -> BlockVerification:
+    if not span.header.is_legacy or span.header.error is not None or span.header.scope != "global" or not span.header.date_str:
+        return BlockVerification(False, None, True, span.header.error or "Invalid legacy global managed block header")
+    actual_lf = raw_text[span.start : span.end_no_eol].replace("\r\n", "\n")
+    date_str = span.header.date_str
+    matched_modes: set[str] = set()
+    templates = _candidate_template_entries(current_template_text)
+
+    # Portable mode NEVER embeds a local handoff_dir.
+    for sup_g, _, _, tmpl in templates:
+        if not sup_g:
+            continue
+        if actual_lf == _render_legacy_global_block(tmpl, f"<{REPO_NAME}>", date_str, handoff_dir=None, handoff_style="aad18f0"):
+            matched_modes.add("portable")
+
+    # Local mode checks coherent tuples: None or each known configured handoff dir.
+    local_handoffs: list[str | None] = [None]
+    for h in handoff_candidates:
+        if h and h not in local_handoffs:
+            local_handoffs.append(h)
+    for sup_g, _, _, tmpl in templates:
+        if not sup_g:
+            continue
+        for h_dir in local_handoffs:
+            styles = ("aad18f0",) if h_dir is None else HISTORICAL_HANDOFF_SUFFIX_STYLES
+            for style in styles:
+                if actual_lf == _render_legacy_global_block(tmpl, current_repo_posix, date_str, handoff_dir=h_dir, handoff_style=style):
+                    matched_modes.add("local")
+
+    if len(matched_modes) == 1:
+        return BlockVerification(True, next(iter(matched_modes)), True, "Matched historical official global block")
+    return BlockVerification(
+        False,
+        None,
+        True,
+        "Managed global block does not match any official release (user-modified or mixed paths; skipped to prevent data loss)",
+    )
+
+
+def _verify_managed_span(
+    span: ManagedBlockSpan,
+    raw_text: str,
+    *,
+    expected_scopes: set[str],
+    current_repo_posix: str,
+    current_template_text: str,
+    handoff_candidates: list[str] | None = None,
+) -> BlockVerification:
+    """Verify a managed block span against either strict sha256 or coherent legacy forward-replay."""
+    hdr = span.header
+    if hdr.scope not in expected_scopes:
+        return BlockVerification(False, None, hdr.is_legacy, f"Unexpected managed block scope '{hdr.scope}'")
+    if hdr.error is not None:
+        return BlockVerification(False, None, hdr.is_legacy, f"Managed block header invalid ({hdr.error})")
+    if not hdr.is_legacy:
+        assert hdr.mode is not None and hdr.sha256 is not None
+        body_lf = raw_text[span.body_start : span.body_end].replace("\r\n", "\n")
+        expected_digest = _compute_block_sha256(hdr.scope, hdr.mode, body_lf)
+        if expected_digest != hdr.sha256:
+            return BlockVerification(
+                False,
+                None,
+                False,
+                "Managed block fingerprint mismatch (user-modified inside block or header mode altered; skipped to prevent data loss)",
+            )
+        if not _check_mode_coherence(hdr.scope, hdr.mode, body_lf):
+            return BlockVerification(
+                False,
+                None,
+                False,
+                f"Managed block header mode '{hdr.mode}' disagrees with body paths (skipped to prevent data loss)",
+            )
+        return BlockVerification(True, hdr.mode, False, "Verified fingerprinted managed block")
+
+    if hdr.scope == "project":
+        return _verify_legacy_project_append_block(span, raw_text, current_repo_posix)
+    if hdr.scope == "global":
+        return _verify_legacy_global_block(
+            span, raw_text, current_repo_posix, current_template_text, handoff_candidates or []
+        )
+    return BlockVerification(False, None, True, f"Legacy block without fingerprint unsupported for scope '{hdr.scope}'")
+
+
+def _verify_legacy_global_plugin_full(
+    raw_text: str,
+    current_repo_posix: str,
+    current_template_text: str,
+    handoff_candidates: list[str],
+) -> tuple[str, str] | None:
+    """Verify an unmarked legacy Antigravity rules/AGENTS.md via exact single-tuple forward-replay."""
+    markers, err = _find_standalone_full_markers(raw_text)
+    if err is not None or len(markers) != 1:
+        return None
+    _, scope, date_str, is_strict = markers[0]
+    if not is_strict or scope != "global" or not date_str:
+        return None
+    _, body_no_bom = _split_bom(raw_text)
+    actual_lf = body_no_bom.replace("\r\n", "\n")
+    matched_modes: set[str] = set()
+    templates = _candidate_template_entries(current_template_text)
+
+    for sup_g, _, _, tmpl in templates:
+        if not sup_g:
+            continue
+        if actual_lf == _render_legacy_global_plugin_full(tmpl, f"<{REPO_NAME}>", date_str, handoff_dir=None, handoff_style="aad18f0"):
+            matched_modes.add("portable")
+
+    local_handoffs: list[str | None] = [None]
+    for h in handoff_candidates:
+        if h and h not in local_handoffs:
+            local_handoffs.append(h)
+    for sup_g, _, _, tmpl in templates:
+        if not sup_g:
+            continue
+        for h_dir in local_handoffs:
+            styles = ("aad18f0",) if h_dir is None else HISTORICAL_HANDOFF_SUFFIX_STYLES
+            for style in styles:
+                if actual_lf == _render_legacy_global_plugin_full(tmpl, current_repo_posix, date_str, handoff_dir=h_dir, handoff_style=style):
+                    matched_modes.add("local")
+
+    if len(matched_modes) == 1:
+        return next(iter(matched_modes)), date_str
+    return None
+
+
+def _verify_legacy_project_full(
+    raw_text: str,
+    current_repo_posix: str,
+    current_template_text: str,
+) -> LegacyFullMatch | None:
+    """Verify legacy fl-ai-universal:full project AGENTS.md (Fork 2A strict guards, else fallback to 2B skip)."""
+    markers, err = _find_standalone_full_markers(raw_text)
+    if err is not None or len(markers) != 1:
+        return None
+    marker_pos, scope, date_str, is_strict = markers[0]
+    if not is_strict or scope is not None or not date_str:
+        return None
+
+    bom, body_no_bom = _split_bom(raw_text)
+    actual_lf = body_no_bom.replace("\r\n", "\n")
+    templates = _candidate_template_entries(current_template_text)
+
+    # Case 2A-1: Entire file is an untouched historical full copy.
+    whole_modes: set[str] = set()
+    for _, _, fmt_cmd, tmpl in templates:
+        for mode, source_ref in (("local", current_repo_posix), ("portable", f"<{REPO_NAME}>")):
+            if actual_lf == _render_legacy_project_full(tmpl, source_ref, date_str, format_cmd=fmt_cmd):
+                whole_modes.add(mode)
+    if len(whole_modes) == 1:
+        return LegacyFullMatch("whole", next(iter(whole_modes)), len(raw_text), date_str)
+
+    # Case 2A-2: Rules 1..5 strictly match a historical 6-rule official prefix up to exact rule-6 line start.
+    lines, line_err = _iter_lines_outside_fences(raw_text)
+    if line_err is not None:
+        return None
+    rule6_offsets = [pos for _, pos, _, line_no_eol in lines if line_no_eol.startswith(RULE6_PREFIX)]
+    if len(rule6_offsets) != 1:
+        return None
+    rule6_pos = rule6_offsets[0]
+    if marker_pos < rule6_pos:
+        return None
+
+    prefix_lf = raw_text[len(bom) : rule6_pos].replace("\r\n", "\n")
+    prefix_modes: set[str] = set()
+    for _, has_r6, fmt_cmd, tmpl in templates:
+        if not has_r6:
+            continue
+        expected_prefix_raw, _ = _split_template_at_rule6(tmpl)
+        for mode, source_ref in (("local", current_repo_posix), ("portable", f"<{REPO_NAME}>")):
+            rendered_prefix = _render_template_paths(expected_prefix_raw, source_ref, format_cmd=fmt_cmd)
+            if prefix_lf == rendered_prefix:
+                prefix_modes.add(mode)
+    if len(prefix_modes) == 1:
+        return LegacyFullMatch("prefix", next(iter(prefix_modes)), rule6_pos, date_str)
+    return None
+
+
+def _verify_markerless_official_project_template(
+    raw_text: str,
+    current_repo_posix: str,
+    current_template_text: str,
+) -> str | None:
+    """Match ONLY a 100% untouched markerless raw copy of an official AGENTS.md template (never partial prefix)."""
+    _, body_no_bom = _split_bom(raw_text)
+    actual_lf = body_no_bom.replace("\r\n", "\n")
+    matched_modes: set[str] = set()
+    for _, _, fmt_cmd, tmpl in _candidate_template_entries(current_template_text):
+        for mode, source_ref in (("local", current_repo_posix), ("portable", f"<{REPO_NAME}>")):
+            rendered = _render_template_paths(tmpl, source_ref, format_cmd=fmt_cmd)
+            if actual_lf == rendered or actual_lf == rendered.rstrip("\n"):
+                matched_modes.add(mode)
+    if len(matched_modes) == 1:
+        return next(iter(matched_modes))
+    return None
+
+
+def _split_yaml_frontmatter(raw_text: str) -> tuple[str, int, int] | None:
+    """Return (frontmatter_lf_no_trailing_eol, fm_start_offset, fm_end_with_eol) if YAML frontmatter starts at line 1."""
+    bom, body = _split_bom(raw_text)
+    lines = body.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n") != "---":
+        return None
+    pos = len(bom) + len(lines[0])
+    fm_chunks = [lines[0]]
+    for chunk in lines[1:]:
+        fm_chunks.append(chunk)
+        pos += len(chunk)
+        if chunk.rstrip("\r\n") == "---":
+            fm_raw = "".join(fm_chunks)
+            fm_lf = fm_raw.replace("\r\n", "\n").rstrip("\n")
+            return fm_lf, len(bom), pos
+    return None
+
+
+def evaluate_skill_update(
+    raw_text: str,
+    *,
+    new_frontmatter_lf: str,
+    new_body_lf: str,
+    stamp: str,
+    official_legacy_lf_sha256: frozenset[str] = frozenset(),
+) -> tuple[str, str | None, str]:
+    """Evaluate a SKILL.md for lossless dual-fingerprint update. Returns (op, new_text_or_None, detail)."""
+    bom, body_no_bom = _split_bom(raw_text)
+    spans, parse_err = _parse_managed_blocks(raw_text)
+    if parse_err is not None:
+        return "SKIP", None, f"Skipped SKILL.md to protect user content: {parse_err}"
+    if any(s.header.scope == "__invalid__" for s in spans):
+        return "SKIP", None, "Skipped SKILL.md to protect user content: invalid managed block start marker"
+
+    skill_spans = [s for s in spans if s.header.scope == "skill"]
+    if len(skill_spans) > 1:
+        return "SKIP", None, "Skipped SKILL.md to protect user content: multiple skill managed blocks found"
+
+    if len(skill_spans) == 1:
+        span = skill_spans[0]
+        ver = _verify_managed_span(
+            span, raw_text, expected_scopes={"skill"}, current_repo_posix="", current_template_text=""
+        )
+        if not ver.ok or ver.mode is None:
+            return "SKIP", None, f"USER-MODIFIED: {ver.detail}"
+
+        fm_info = _split_yaml_frontmatter(raw_text)
+        fm_untouched = (
+            fm_info is not None
+            and span.header.fm_sha256 is not None
+            and _compute_skill_fm_sha256(fm_info[0]) == span.header.fm_sha256
+        )
+        clean_new_fm = new_frontmatter_lf.replace("\r\n", "\n").rstrip("\n")
+        clean_new_body = new_body_lf.replace("\r\n", "\n")
+        if not clean_new_body.endswith("\n"):
+            clean_new_body += "\n"
+
+        # Check idempotency using existing date_str.
+        existing_date = span.header.date_str or stamp
+        target_fm_sha = _compute_skill_fm_sha256(clean_new_fm) if fm_untouched else span.header.fm_sha256
+        same_date_block = _wrap_managed_block("skill", ver.mode, existing_date, clean_new_body, fm_sha256=target_fm_sha)
+        actual_block_lf = raw_text[span.start : span.end_no_eol].replace("\r\n", "\n")
+        fm_changed = fm_untouched and fm_info is not None and fm_info[0] != clean_new_fm
+        block_changed = actual_block_lf != same_date_block
+        if not fm_changed and not block_changed:
+            return "SKIP", None, "Managed SKILL.md already up-to-date"
+
+        eol = _detect_span_eol(raw_text[span.start : span.end_no_eol], raw_text)
+        new_block_lf = _wrap_managed_block("skill", ver.mode, stamp, clean_new_body, fm_sha256=target_fm_sha)
+        new_block = _apply_eol(new_block_lf, eol)
+
+        if fm_changed and fm_info is not None:
+            _, fm_start, fm_end = fm_info
+            fm_eol = "\r\n" if "\r\n" in raw_text[fm_start:fm_end] else "\n"
+            trailing_fm_eol = raw_text[fm_end - len(fm_eol) : fm_end] if raw_text[fm_start:fm_end].endswith(fm_eol) else fm_eol
+            new_fm_raw = _apply_eol(clean_new_fm, fm_eol) + trailing_fm_eol
+            updated = raw_text[:fm_start] + new_fm_raw + raw_text[fm_end : span.start] + new_block + raw_text[span.end_no_eol :]
+            return "UPDATE", updated, "Updated SKILL.md frontmatter and managed body in place (preserved outer bytes)"
+
+        updated = raw_text[: span.start] + new_block + raw_text[span.end_no_eol :]
+        detail = (
+            "Updated SKILL.md managed body in place (preserved user-modified frontmatter and outer bytes)"
+            if not fm_untouched
+            else "Updated SKILL.md managed body in place (preserved outer bytes)"
+        )
+        return "UPDATE", updated, detail
+
+    # No skill managed block: only upgrade if whole file matches an official legacy hash verbatim.
+    if official_legacy_lf_sha256 and _lf_sha256(body_no_bom.encode("utf-8")) in official_legacy_lf_sha256:
+        eol = "\r\n" if ("\r\n" in raw_text and "\n" not in raw_text.replace("\r\n", "")) else "\n"
+        upgraded = bom + _apply_eol(
+            build_managed_skill_content(new_frontmatter_lf, new_body_lf, mode="local", stamp=stamp), eol
+        )
+        return "UPDATE", upgraded, "Upgraded untouched legacy official SKILL.md with dual-fingerprint managed block"
+    return "SKIP", None, "Unmarked custom SKILL.md kept untouched (no managed block and not an official legacy copy)"
+
+
+def evaluate_skill_retire(
+    raw_text: str,
+    *,
+    retired_legacy_lf_sha256: frozenset[str],
+) -> tuple[str, str]:
+    """Evaluate a retired SKILL.md (Fork 1B: any user customization keeps the whole file; pure official -> DELETE-PENDING)."""
+    _, body_no_bom = _split_bom(raw_text)
+    spans, parse_err = _parse_managed_blocks(raw_text)
+    if parse_err is not None:
+        return "SKIP", f"USER-MODIFIED: retired SKILL.md kept ({parse_err})"
+    if any(s.header.scope == "__invalid__" for s in spans):
+        return "SKIP", "USER-MODIFIED: retired SKILL.md kept (invalid managed block header)"
+
+    skill_spans = [s for s in spans if s.header.scope == "skill"]
+    if len(skill_spans) > 1:
+        return "SKIP", "USER-MODIFIED: retired SKILL.md kept (multiple skill managed blocks)"
+
+    if len(skill_spans) == 1:
+        span = skill_spans[0]
+        ver = _verify_managed_span(
+            span, raw_text, expected_scopes={"skill"}, current_repo_posix="", current_template_text=""
+        )
+        if not ver.ok:
+            return "SKIP", f"USER-MODIFIED: retired SKILL.md kept ({ver.detail})"
+        fm_info = _split_yaml_frontmatter(raw_text)
+        if fm_info is None or span.header.fm_sha256 is None or _compute_skill_fm_sha256(fm_info[0]) != span.header.fm_sha256:
+            return "SKIP", "USER-MODIFIED: retired SKILL.md frontmatter customized (kept whole file)"
+        _, _, fm_end = fm_info
+        between = raw_text[fm_end : span.start]
+        after = raw_text[span.end_with_eol :]
+        if between not in ("", "\n", "\r\n") or after != "":
+            return "SKIP", "USER-MODIFIED: retired SKILL.md has user content outside managed block (kept whole file)"
+        return "DELETE-PENDING", "Untouched official retired SKILL.md eligible for confirmed deletion"
+
+    if _lf_sha256(body_no_bom.encode("utf-8")) in retired_legacy_lf_sha256:
+        return "DELETE-PENDING", "Untouched legacy official retired SKILL.md eligible for confirmed deletion"
+    return "SKIP", "USER-MODIFIED: Customized or user-owned retired SKILL.md kept untouched"
 
 
 def _trim_one_trailing_blank_eol(before: str) -> str:
@@ -453,14 +1296,14 @@ def _trim_one_trailing_blank_eol(before: str) -> str:
     return before
 
 
-def _remove_block_span(raw_text: str, span: ManagedBlockSpan) -> str:
+def _remove_block_span(raw_text: str, span: ManagedBlockSpan, *, trim_leading_blank: bool = True) -> str:
     before = raw_text[: span.start]
     after = raw_text[span.end_with_eol :]
     if before == "" and after == "":
         return ""
     if before == "":
         return after
-    trimmed_before = _trim_one_trailing_blank_eol(before)
+    trimmed_before = _trim_one_trailing_blank_eol(before) if trim_leading_blank else before
     return trimmed_before + after
 
 
@@ -473,8 +1316,9 @@ def _strip_managed_block(raw_text: str, *, require_global_scope: bool = True) ->
     if not targets:
         return raw_text, 0, None
     updated = raw_text
+    multi = len(targets) > 1
     for span in reversed(targets):
-        updated = _remove_block_span(updated, span)
+        updated = _remove_block_span(updated, span, trim_leading_blank=(not multi))
     return updated, len(targets), None
 
 
@@ -490,10 +1334,12 @@ def _prune_empty_dirs(start_dir: Path, stop_at: Path) -> None:
         cur = cur.parent
 
 
-def _parse_global_tools_arg(raw: str | None) -> list[str] | None:
-    """Return None for auto-detection or an ordered deduplicated list of requested tool IDs."""
+def _parse_global_tools_arg(raw: str | None, *, allow_none: bool = False) -> list[str] | None:
+    """Return None for auto-detection, [] for 'none' (when allow_none), or an ordered deduplicated tool ID list."""
     if raw is None or raw.strip() == "" or raw.strip().lower() == "auto":
         return None
+    if allow_none and raw.strip().lower() == "none":
+        return []
     seen: list[str] = []
     for part in raw.split(","):
         tok = part.strip().lower()
@@ -501,9 +1347,15 @@ def _parse_global_tools_arg(raw: str | None) -> list[str] | None:
             continue
         if tok == "auto":
             raise ValueError("--global-tools cannot combine 'auto' with explicit tool names.")
-        if tok not in GLOBAL_TOOL_SPECS:
+        if tok == "none":
+            if allow_none:
+                raise ValueError("--global-tools cannot combine 'none' with explicit tool names.")
             valid = ", ".join(GLOBAL_TOOL_ORDER)
             raise ValueError(f"Unknown global tool '{tok}'. Supported values: auto, {valid}.")
+        if tok not in GLOBAL_TOOL_SPECS:
+            valid = ", ".join(GLOBAL_TOOL_ORDER)
+            extra = ", none" if allow_none else ""
+            raise ValueError(f"Unknown global tool '{tok}'. Supported values: auto{extra}, {valid}.")
         if tok not in seen:
             seen.append(tok)
     if not seen:
@@ -704,16 +1556,364 @@ def _remove_retired_skill(
     return [Action("REMOVE", str(skill_dst), f"Removed retired official {scope_label} human-sync-gate skill")], True
 
 
-def _refresh_managed_spans(text: str, spans: list[ManagedBlockSpan], block: str) -> str | None:
-    """Replace the first span with `block` and drop the others; None when a single span is already current."""
-    first = spans[0]
-    old_block = text[first.start : first.end_no_eol]
-    if len(spans) == 1 and _normalize_ignoring_date(old_block) == _normalize_ignoring_date(block):
-        return None
-    updated = text
-    for extra_span in reversed(spans[1:]):
-        updated = _remove_block_span(updated, extra_span)
-    return updated[: first.start] + block + updated[first.end_no_eol :]
+@dataclass(frozen=True)
+class PlannedTarget:
+    op: str  # UPDATE | DELETE | DELETE-PENDING | SKIP
+    canonical_intent: str  # UPDATE | DELETE_ELIGIBLE | DELETE_DIR_ELIGIBLE | SKIP
+    path: Path
+    detail: str
+    reason_code: str  # OK | UP-TO-DATE | UNMANAGED | USER-MODIFIED | MULTI-BLOCK | CORRUPT-MARKER | CONFLICT | DELETE-CONFIRM-REQUIRED
+    existed_before: bool
+    raw_sha256: str | None
+    new_bytes: bytes | None = None
+    is_dir: bool = False
+
+    def to_action(self) -> Action:
+        return Action(self.op, str(self.path), self.detail)
+
+
+@dataclass(frozen=True)
+class UpdatePlan:
+    targets: tuple[PlannedTarget, ...]
+    digest: str
+    status: str  # CLEAN | UP-TO-DATE | NEEDS-CONFIRM
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    actions: list[Action]
+    plan_digest: str
+    status: str  # CLEAN | UP-TO-DATE | NEEDS-CONFIRM
+    targets: tuple[PlannedTarget, ...]
+
+
+@contextlib.contextmanager
+def _acquire_target_locks(home_resolved: Path, paths: list[Path]) -> Iterator[None]:
+    """Acquire exclusive per-target OS advisory locks in deterministic canonical order; never called in --dry-run."""
+    norm_keys = sorted({_norm_path(p) for p in paths})
+    if not norm_keys:
+        yield
+        return
+    lock_dir = _validate_rel_path(home_resolved, LOCK_REL_DIR, boundary_label="home", expect_file=False)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    handles: list[int] = []
+    try:
+        for key in norm_keys:
+            lock_name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock"
+            lock_path = _validate_rel_path(home_resolved, LOCK_REL_DIR / lock_name, boundary_label="home", expect_file=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if sys.platform.startswith("win"):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+            except Exception:
+                os.close(fd)
+                raise
+            handles.append(fd)
+        yield
+    finally:
+        for fd in reversed(handles):
+            try:
+                if sys.platform.startswith("win"):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _compute_plan_digest(targets: list[PlannedTarget]) -> str:
+    """Deterministic SHA-256 over all candidate targets (including absent/skipped targets, dirs, and full raw bytes)."""
+    rows = []
+    for t in sorted(targets, key=lambda item: (_norm_path(item.path), item.is_dir)):
+        new_sha = hashlib.sha256(t.new_bytes).hexdigest() if t.new_bytes is not None else ""
+        rows.append([_norm_path(t.path), t.canonical_intent, t.is_dir, t.existed_before, t.raw_sha256 or "", new_sha])
+    payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _classify_plan_status(targets: list[PlannedTarget]) -> str:
+    warning_codes = {"USER-MODIFIED", "MULTI-BLOCK", "CORRUPT-MARKER", "CONFLICT", "DELETE-CONFIRM-REQUIRED"}
+    if any(t.reason_code in warning_codes or t.op == "DELETE-PENDING" for t in targets):
+        return "NEEDS-CONFIRM"
+    if any(t.op in ("UPDATE", "DELETE") for t in targets):
+        return "CLEAN"
+    return "UP-TO-DATE"
+
+
+def _refresh_verified_managed_spans(
+    raw_text: str,
+    all_spans: list[ManagedBlockSpan],
+    matching_spans: list[ManagedBlockSpan],
+    *,
+    expected_scopes: set[str],
+    current_repo_posix: str,
+    current_template_text: str,
+    handoff_candidates: list[str] | None,
+    render_block: object,
+    stamp: str,
+    label: str,
+    allow_multi_consolidate: bool,
+    explicit_portable: bool | None = None,
+) -> tuple[str, str | None, str, str]:
+    """Verify every matching span before refreshing in place.
+
+    Returns (op, updated_text_or_None, detail, reason_code).
+    """
+    if any(s.header.scope == "__invalid__" for s in all_spans):
+        return (
+            "SKIP",
+            None,
+            f"USER-MODIFIED: Skipped {label} to protect user content (invalid managed block header)",
+            "USER-MODIFIED",
+        )
+    if len(matching_spans) > 1 and not allow_multi_consolidate:
+        return (
+            "SKIP",
+            None,
+            f"MULTI-BLOCK: Skipped {label} because {len(matching_spans)} managed blocks exist; deduplicate manually to avoid data loss",
+            "MULTI-BLOCK",
+        )
+
+    scopes_found = {s.header.scope for s in matching_spans}
+    if len(scopes_found) > 1:
+        return (
+            "SKIP",
+            None,
+            f"USER-MODIFIED: Skipped {label} because managed blocks have mixed scopes ({', '.join(sorted(scopes_found))})",
+            "USER-MODIFIED",
+        )
+
+    verifications: list[BlockVerification] = []
+    for span in matching_spans:
+        ver = _verify_managed_span(
+            span,
+            raw_text,
+            expected_scopes=expected_scopes,
+            current_repo_posix=current_repo_posix,
+            current_template_text=current_template_text,
+            handoff_candidates=handoff_candidates,
+        )
+        if not ver.ok or ver.mode is None:
+            return ("SKIP", None, f"USER-MODIFIED: Skipped {label}: {ver.detail}", "USER-MODIFIED")
+        verifications.append(ver)
+
+    modes_found = {v.mode for v in verifications if v.mode is not None}
+    if len(modes_found) != 1:
+        return (
+            "SKIP",
+            None,
+            f"USER-MODIFIED: Skipped {label} because managed blocks mix local and portable modes",
+            "USER-MODIFIED",
+        )
+
+    detected_mode = next(iter(modes_found))
+    effective_mode = "portable" if explicit_portable is True else detected_mode
+    first = matching_spans[0]
+    first_ver = verifications[0]
+
+    # Exact idempotency check for already-fingerprinted single blocks (no date-stripping regex, no .strip()).
+    if len(matching_spans) == 1 and not first_ver.is_legacy and first.header.date_str is not None:
+        same_date_lf = render_block(first.header.scope, effective_mode, first.header.date_str)
+        actual_lf = raw_text[first.start : first.end_no_eol].replace("\r\n", "\n")
+        if actual_lf == same_date_lf:
+            return ("SKIP", None, f"{label} already up-to-date", "UP-TO-DATE")
+
+    eol = _detect_span_eol(raw_text[first.start : first.end_no_eol], raw_text)
+    new_block_lf = render_block(first.header.scope, effective_mode, stamp)
+    new_block = _apply_eol(new_block_lf, eol)
+
+    updated = raw_text
+    for extra_span in reversed(matching_spans[1:]):
+        updated = _remove_block_span(updated, extra_span, trim_leading_blank=False)
+    updated = updated[: first.start] + new_block + updated[first.end_no_eol :]
+
+    detail = (
+        f"Consolidated {len(matching_spans)} verified {label} blocks into one up-to-date block"
+        if len(matching_spans) > 1
+        else f"Updated {label} in place (preserved all surrounding bytes)"
+    )
+    return ("UPDATE", updated, detail, "OK")
+
+
+def _evaluate_antigravity_rules_update(
+    rules_text: str,
+    *,
+    current_repo_posix: str,
+    template_text: str,
+    handoff_rule_ref: str | None,
+    handoff_candidates: list[str],
+    stamp: str,
+    allow_multi_consolidate: bool,
+    explicit_portable: bool | None = None,
+) -> tuple[str, str | None, str, str]:
+    """Evaluate Antigravity plugin rules/AGENTS.md via managed block or strict legacy full replay."""
+    spans, parse_err = _parse_managed_blocks(rules_text)
+    if parse_err is not None:
+        return (
+            "SKIP",
+            None,
+            f"Skipped Antigravity global universal rules to protect user content: {parse_err}",
+            "CORRUPT-MARKER",
+        )
+    if any(s.header.scope == "__invalid__" for s in spans):
+        return (
+            "SKIP",
+            None,
+            "USER-MODIFIED: Skipped Antigravity global universal rules (invalid managed block header)",
+            "USER-MODIFIED",
+        )
+    global_spans = [s for s in spans if s.header.scope == "global"]
+
+    def _render_ag(_scope: str, mode: str, dt: str) -> str:
+        s_ref = f"<{REPO_NAME}>" if mode == "portable" else current_repo_posix
+        h_ref = None if mode == "portable" else handoff_rule_ref
+        return build_global_plugin_managed_block(template_text, s_ref, dt, handoff_dir=h_ref)
+
+    if global_spans:
+        return _refresh_verified_managed_spans(
+            rules_text,
+            spans,
+            global_spans,
+            expected_scopes={"global"},
+            current_repo_posix=current_repo_posix,
+            current_template_text=template_text,
+            handoff_candidates=handoff_candidates,
+            render_block=_render_ag,
+            stamp=stamp,
+            label="Antigravity global universal rules",
+            allow_multi_consolidate=allow_multi_consolidate,
+            explicit_portable=explicit_portable,
+        )
+
+    legacy_match = _verify_legacy_global_plugin_full(
+        rules_text, current_repo_posix, template_text, handoff_candidates
+    )
+    if legacy_match is not None:
+        detected_mode, _ = legacy_match
+        effective_mode = "portable" if explicit_portable is True else detected_mode
+        bom, body_no_bom = _split_bom(rules_text)
+        eol = "\r\n" if ("\r\n" in body_no_bom and "\n" not in body_no_bom.replace("\r\n", "")) else "\n"
+        new_lf = _render_ag("global", effective_mode, stamp) + "\n"
+        return (
+            "UPDATE",
+            bom + _apply_eol(new_lf, eol),
+            "Migrated untouched legacy Antigravity global universal rules to fingerprinted managed block",
+            "OK",
+        )
+
+    return (
+        "SKIP",
+        None,
+        "USER-MODIFIED: Antigravity global universal rules were customized outside official templates (skipped to prevent data loss)",
+        "USER-MODIFIED",
+    )
+
+
+def _evaluate_project_agents_update(
+    existing: str,
+    *,
+    current_repo_posix: str,
+    template_text: str,
+    stamp: str,
+    allow_multi_consolidate: bool,
+    allow_markerless_official: bool,
+    explicit_portable: bool | None = None,
+) -> tuple[str, str | None, str, str]:
+    """Evaluate existing project AGENTS.md strictly: managed block first, then Fork 2A legacy full, else skip."""
+    spans, parse_err = _parse_managed_blocks(existing)
+    if parse_err is not None:
+        return ("SKIP", None, f"Skipped AGENTS.md to protect user content: {parse_err}", "CORRUPT-MARKER")
+    if any(s.header.scope == "__invalid__" for s in spans):
+        return (
+            "SKIP",
+            None,
+            "USER-MODIFIED: Skipped AGENTS.md to protect user content (invalid managed block header)",
+            "USER-MODIFIED",
+        )
+
+    proj_spans = [s for s in spans if s.header.scope in ("project", "project-full")]
+    if proj_spans:
+        def _render_proj(scope: str, mode: str, dt: str) -> str:
+            s_ref = f"<{REPO_NAME}>" if mode == "portable" else current_repo_posix
+            if scope == "project-full":
+                return build_project_full_managed_block(template_text, s_ref, dt)
+            return build_append_agents_block(s_ref, dt)
+
+        return _refresh_verified_managed_spans(
+            existing,
+            spans,
+            proj_spans,
+            expected_scopes={"project", "project-full"},
+            current_repo_posix=current_repo_posix,
+            current_template_text=template_text,
+            handoff_candidates=None,
+            render_block=_render_proj,
+            stamp=stamp,
+            label="managed fl-ai-universal block",
+            allow_multi_consolidate=allow_multi_consolidate,
+            explicit_portable=explicit_portable,
+        )
+
+    full_markers, marker_err = _find_standalone_full_markers(existing)
+    if marker_err is not None:
+        return ("SKIP", None, f"Skipped AGENTS.md to protect user content: {marker_err}", "CORRUPT-MARKER")
+
+    if full_markers:
+        legacy_full = _verify_legacy_project_full(existing, current_repo_posix, template_text)
+        if legacy_full is not None:
+            bom, body_no_bom = _split_bom(existing)
+            effective_mode = "portable" if explicit_portable is True else legacy_full.mode
+            s_ref = f"<{REPO_NAME}>" if effective_mode == "portable" else current_repo_posix
+            if legacy_full.kind == "whole":
+                eol = "\r\n" if ("\r\n" in body_no_bom and "\n" not in body_no_bom.replace("\r\n", "")) else "\n"
+                new_lf = build_full_agents_content(template_text, s_ref, stamp)
+                return (
+                    "UPDATE",
+                    bom + _apply_eol(new_lf, eol),
+                    "Migrated untouched legacy full AGENTS.md to fingerprinted managed block",
+                    "OK",
+                )
+            prefix_raw = existing[len(bom) : legacy_full.prefix_end_offset]
+            eol = _detect_span_eol(prefix_raw, existing)
+            new_prefix_lf = build_project_full_managed_block(template_text, s_ref, stamp) + "\n"
+            updated = bom + _apply_eol(new_prefix_lf, eol) + existing[legacy_full.prefix_end_offset :]
+            return (
+                "UPDATE",
+                updated,
+                "Migrated rules 1-5 of legacy full AGENTS.md to fingerprinted managed block (preserved rule 6 and trailing bytes)",
+                "OK",
+            )
+        return (
+            "SKIP",
+            None,
+            "USER-MODIFIED: Legacy full AGENTS.md was modified or ambiguous (fallback 2B: skipped to prevent data loss)",
+            "USER-MODIFIED",
+        )
+
+    if allow_markerless_official:
+        markerless_mode = _verify_markerless_official_project_template(existing, current_repo_posix, template_text)
+        if markerless_mode is not None:
+            bom, body_no_bom = _split_bom(existing)
+            effective_mode = "portable" if explicit_portable is True else markerless_mode
+            s_ref = f"<{REPO_NAME}>" if effective_mode == "portable" else current_repo_posix
+            eol = "\r\n" if ("\r\n" in body_no_bom and "\n" not in body_no_bom.replace("\r\n", "")) else "\n"
+            new_lf = build_full_agents_content(template_text, s_ref, stamp)
+            return (
+                "UPDATE",
+                bom + _apply_eol(new_lf, eol),
+                "Upgraded untouched markerless official AGENTS.md copy to fingerprinted managed block",
+                "OK",
+            )
+
+    return ("SKIP", None, "Unmarked user AGENTS.md kept untouched (no managed block found)", "UNMANAGED")
 
 
 def _preflight_global_specs(
@@ -895,6 +2095,12 @@ def configure_handoff_standalone(
     if not home_resolved.is_dir():
         raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
 
+    # Capture previous configured handoff path before mutating handoff.json so legacy blocks can replay cleanly.
+    try:
+        previous_handoff = load_handoff_config(home_resolved)
+    except (ValueError, OSError):
+        previous_handoff = None
+
     validated_handoff = _resolve_handoff_preflight(
         src,
         home_resolved,
@@ -911,6 +2117,7 @@ def configure_handoff_standalone(
     installed_tools = _detect_installed_global_tools(home_resolved)
     synced_specs: list[GlobalToolSpec] = []
     if installed_tools:
+        prev_candidates = [previous_handoff.as_posix()] if previous_handoff is not None else []
         _, synced_specs = setup_global(
             src,
             home_resolved,
@@ -920,6 +2127,8 @@ def configure_handoff_standalone(
             stamp=stamp,
             actions_out=actions,
             _effective_handoff_override=(True, validated_handoff),
+            _update_only=True,
+            _extra_handoff_candidates=prev_candidates,
         )
     return actions, validated_handoff, synced_specs
 
@@ -937,6 +2146,8 @@ def setup_global(
     clear_handoff_dir: bool = False,
     actions_out: list[Action] | None = None,
     _effective_handoff_override: tuple[bool, Path | None] | None = None,
+    _update_only: bool = False,
+    _extra_handoff_candidates: list[str] | None = None,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
     """Install or update fl-ai-universal globally in detected AI tool directories."""
     if handoff_dir is not None and clear_handoff_dir:
@@ -953,7 +2164,13 @@ def setup_global(
 
     template_text = agents_src.read_text(encoding="utf-8")
     date_str = stamp or date.today().isoformat()
-    source_ref = f"<{REPO_NAME}>" if portable else src.as_posix()
+    current_repo_posix = src.as_posix()
+    source_ref = f"<{REPO_NAME}>" if portable else current_repo_posix
+
+    try:
+        existing_handoff = load_handoff_config(home_resolved)
+    except (ValueError, OSError):
+        existing_handoff = None
 
     has_handoff_mutation = (handoff_dir is not None or clear_handoff_dir) and _effective_handoff_override is None
     if _effective_handoff_override is not None:
@@ -982,6 +2199,15 @@ def setup_global(
         return actions, selected_specs
 
     handoff_rule_ref = None if (portable or resolved_handoff is None) else resolved_handoff.as_posix()
+    handoff_candidates: list[str] = []
+    for cand in (
+        resolved_handoff.as_posix() if resolved_handoff is not None else None,
+        existing_handoff.as_posix() if existing_handoff is not None else None,
+        *(_extra_handoff_candidates or []),
+    ):
+        if cand and cand not in handoff_candidates:
+            handoff_candidates.append(cand)
+
     plugin_json_content = build_antigravity_plugin_json()
     plugin_rules_content = build_global_plugin_agents_content(
         template_text, source_ref, date_str, handoff_dir=handoff_rule_ref
@@ -989,6 +2215,7 @@ def setup_global(
     managed_block = build_global_managed_block(
         template_text, source_ref, date_str, handoff_dir=handoff_rule_ref
     )
+    explicit_portable = True if portable else None
 
     for spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found in validated:
         if spec.mode == "antigravity_plugin":
@@ -997,7 +2224,7 @@ def setup_global(
             ownership = _inspect_antigravity_plugin(
                 plugin_dir, rules_text, manifest_text, nested_manifest_exists=bool(nested_manifests_found)
             )
-            if ownership == "UNMANAGED_CONFLICT" and (nested_manifests_found or not force):
+            if ownership == "UNMANAGED_CONFLICT" and (nested_manifests_found or not force or _update_only):
                 conflict_files = list(nested_manifests_found) + [
                     name
                     for name, present in (
@@ -1021,36 +2248,62 @@ def setup_global(
                 continue
 
             if manifest_text is None:
-                if not dry_run:
-                    _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
-                actions.append(Action("CREATE", str(plugin_json_dst), "Created Antigravity global plugin manifest"))
-            elif manifest_text.replace("\r\n", "\n") == plugin_json_content:
+                if _update_only:
+                    actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest absent (update-only does not recreate)"))
+                else:
+                    if not dry_run:
+                        _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
+                    actions.append(Action("CREATE", str(plugin_json_dst), "Created Antigravity global plugin manifest"))
+            elif _is_official_antigravity_manifest(manifest_text):
                 actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest already up-to-date"))
-            else:
+            elif force and not _update_only:
                 if not dry_run:
                     _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
                 actions.append(Action("UPDATE", str(plugin_json_dst), "Updated Antigravity global plugin manifest"))
+            else:
+                actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest is customized (skipped)"))
 
             if rules_text is None:
-                if not dry_run:
-                    _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
-                actions.append(
-                    Action("CREATE", str(rules_dst), f"Installed Antigravity global universal rules (source ref: {source_ref})")
-                )
-            elif _normalize_ignoring_date(rules_text) == _normalize_ignoring_date(plugin_rules_content):
-                actions.append(Action("SKIP", str(rules_dst), "Antigravity global universal rules already up-to-date"))
+                if _update_only:
+                    actions.append(Action("SKIP", str(rules_dst), "Antigravity global universal rules absent (update-only does not recreate)"))
+                else:
+                    if not dry_run:
+                        _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
+                    actions.append(
+                        Action("CREATE", str(rules_dst), f"Installed Antigravity global universal rules (source ref: {source_ref})")
+                    )
             else:
-                if not dry_run:
-                    _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
-                actions.append(Action("UPDATE", str(rules_dst), "Updated Antigravity global universal rules"))
+                op, updated_text, detail, _ = _evaluate_antigravity_rules_update(
+                    rules_text,
+                    current_repo_posix=current_repo_posix,
+                    template_text=template_text,
+                    handoff_rule_ref=handoff_rule_ref,
+                    handoff_candidates=handoff_candidates,
+                    stamp=date_str,
+                    allow_multi_consolidate=(not _update_only),
+                    explicit_portable=explicit_portable,
+                )
+                if op == "UPDATE" and updated_text is not None:
+                    if not dry_run:
+                        _atomic_write_bytes(rules_dst, updated_text.encode("utf-8"))
+                    actions.append(Action("UPDATE", str(rules_dst), detail))
+                elif force and not _update_only and ownership == "UNMANAGED_CONFLICT":
+                    if not dry_run:
+                        _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
+                    actions.append(Action("UPDATE", str(rules_dst), "Updated Antigravity global universal rules (--force)"))
+                else:
+                    actions.append(Action("SKIP", str(rules_dst), detail))
         else:
             # Shared user-level rule file (~/.codex/AGENTS.md, ~/.claude/CLAUDE.md, ~/.gemini/GEMINI.md)
             if rules_text is None:
-                if not dry_run:
-                    _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
-                actions.append(
-                    Action("CREATE", str(rules_dst), f"Created {spec.display_name} global rule file with managed {REPO_NAME} block")
-                )
+                if _update_only:
+                    actions.append(Action("SKIP", str(rules_dst), f"{spec.display_name} global rule file absent (update-only does not create)"))
+                else:
+                    if not dry_run:
+                        _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
+                    actions.append(
+                        Action("CREATE", str(rules_dst), f"Created {spec.display_name} global rule file with managed {REPO_NAME} block")
+                    )
             else:
                 spans, parse_err = _parse_managed_blocks(rules_text)
                 global_spans = [s for s in spans if s.is_global]
@@ -1058,21 +2311,40 @@ def setup_global(
                     actions.append(
                         Action("SKIP", str(rules_dst), f"Skipped {spec.display_name} global rules to protect user content: {parse_err}")
                     )
+                elif any(s.header.scope == "__invalid__" for s in spans):
+                    actions.append(
+                        Action("SKIP", str(rules_dst), f"USER-MODIFIED: Skipped {spec.display_name} global rules to protect user content (invalid start marker)")
+                    )
                 elif global_spans:
-                    updated = _refresh_managed_spans(rules_text, global_spans, managed_block)
-                    if updated is None:
-                        actions.append(
-                            Action("SKIP", str(rules_dst), f"{spec.display_name} global {REPO_NAME} block already up-to-date")
-                        )
-                    else:
+                    def _render_shared(_scope: str, mode: str, dt: str) -> str:
+                        s_ref = f"<{REPO_NAME}>" if mode == "portable" else current_repo_posix
+                        h_ref = None if mode == "portable" else handoff_rule_ref
+                        return build_global_managed_block(template_text, s_ref, dt, handoff_dir=h_ref)
+
+                    op, updated, detail, _ = _refresh_verified_managed_spans(
+                        rules_text,
+                        spans,
+                        global_spans,
+                        expected_scopes={"global"},
+                        current_repo_posix=current_repo_posix,
+                        current_template_text=template_text,
+                        handoff_candidates=handoff_candidates,
+                        render_block=_render_shared,
+                        stamp=date_str,
+                        label=f"{spec.display_name} global {REPO_NAME} block",
+                        allow_multi_consolidate=(not _update_only),
+                        explicit_portable=explicit_portable,
+                    )
+                    if op == "UPDATE" and updated is not None:
                         if not dry_run:
                             _atomic_write_bytes(rules_dst, updated.encode("utf-8"))
-                        detail = (
-                            f"Consolidated {len(global_spans)} {REPO_NAME} global blocks into one up-to-date block"
-                            if len(global_spans) > 1
-                            else f"Updated {spec.display_name} global {REPO_NAME} block in place (preserved all surrounding bytes)"
-                        )
                         actions.append(Action("UPDATE", str(rules_dst), detail))
+                    else:
+                        actions.append(Action("SKIP", str(rules_dst), detail))
+                elif _update_only:
+                    actions.append(
+                        Action("SKIP", str(rules_dst), f"No managed global {REPO_NAME} block in {spec.display_name} rules (update-only does not append)")
+                    )
                 elif rules_text.strip() == "":
                     if not dry_run:
                         _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
@@ -1099,7 +2371,7 @@ def setup_global(
                         )
                     )
 
-        # Retired skill: report only. Deletion is reserved for the explicit --remove-global entry point.
+        # Retired skill: report only. Deletion is reserved for --remove-global or --update --confirm-delete.
         if skill_dst is not None and skill_dst.is_file():
             actions.append(
                 Action(
@@ -1175,12 +2447,28 @@ def remove_global(
 
             if ownership == "MANAGED":
                 if rules_text is not None:
-                    if not dry_run:
-                        rules_dst.unlink()
-                        _prune_empty_dirs(rules_dst.parent, plugin_dir)
-                    removed_paths.add(_norm_path(rules_dst))
-                    removed_raw_paths.append(rules_dst)
-                    actions.append(Action("REMOVE", str(rules_dst), "Removed Antigravity global universal rules"))
+                    cleaned, removed_count, parse_err = _strip_managed_block(rules_text, require_global_scope=True)
+                    if parse_err is not None:
+                        actions.append(
+                            Action("SKIP", str(rules_dst), f"Skipped Antigravity global rules to protect user content: {parse_err}")
+                        )
+                    elif removed_count > 0 and cleaned != "":
+                        if not dry_run:
+                            _atomic_write_bytes(rules_dst, cleaned.encode("utf-8"))
+                        actions.append(
+                            Action(
+                                "UPDATE",
+                                str(rules_dst),
+                                "Removed managed fl-ai-universal block from Antigravity global rules (preserved all user content)",
+                            )
+                        )
+                    else:
+                        if not dry_run:
+                            rules_dst.unlink()
+                            _prune_empty_dirs(rules_dst.parent, plugin_dir)
+                        removed_paths.add(_norm_path(rules_dst))
+                        removed_raw_paths.append(rules_dst)
+                        actions.append(Action("REMOVE", str(rules_dst), "Removed Antigravity global universal rules"))
 
                 if manifest_text is not None:
                     if not dry_run:
@@ -1309,7 +2597,7 @@ def format_global_hints(
         if a.op == "SKIP"
         and any(
             kw in a.detail.lower()
-            for kw in ("unmanaged", "protect user content", "unclosed", "nested", "unmatched")
+            for kw in ("unmanaged", "protect user content", "unclosed", "nested", "unmatched", "user-modified", "multi-block")
         )
     ]
     if conflict_skips:
@@ -1441,8 +2729,537 @@ def format_global_overlap_hints(home_dir: Path) -> list[str]:
     ]
 
 
-def _normalize_ignoring_date(text: str) -> str:
-    return DATE_STRIP_RE.sub("YYYY-MM-DD", text.replace("\r\n", "\n").strip())
+def _raw_file_sha256(path: Path) -> tuple[bool, str | None, bytes | None]:
+    if not path.is_file():
+        return False, None, None
+    raw = path.read_bytes()
+    return True, hashlib.sha256(raw).hexdigest(), raw
+
+
+def _collect_ancestor_dirs(file_path: Path, stop_dir: Path) -> list[Path]:
+    """Return ancestor directories strictly between file_path and stop_dir (deepest-first)."""
+    ancestors: list[Path] = []
+    stop_norm = _norm_path(stop_dir)
+    cur = file_path.parent
+    while _norm_path(cur) != stop_norm and _is_within_dir(stop_dir, cur):
+        ancestors.append(cur)
+        cur = cur.parent
+    return ancestors
+
+
+def _compute_prunable_dirs_for_deletions(delete_entries: list[tuple[Path, Path]]) -> list[Path]:
+    """Return deterministic deepest-first directories that become empty strictly after removing delete_entries."""
+    planned_removed: set[str] = {_norm_path(p) for p, _ in delete_entries}
+    candidates: dict[str, Path] = {}
+    for file_path, stop_dir in delete_entries:
+        for anc in _collect_ancestor_dirs(file_path, stop_dir):
+            key = _norm_path(anc)
+            if key not in candidates:
+                candidates[key] = anc
+
+    prunable: list[Path] = []
+    for key, dir_path in sorted(candidates.items(), key=lambda kv: (-len(kv[1].parts), kv[0])):
+        try:
+            st = os.stat(dir_path, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            continue
+        attrs = getattr(st, "st_file_attributes", 0) or 0
+        reparse_tag = getattr(st, "st_reparse_tag", 0) or 0
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) or reparse_tag in (
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+        ):
+            continue
+        try:
+            with os.scandir(dir_path) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        all_planned = bool(entries)
+        for entry in entries:
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except OSError:
+                all_planned = False
+                break
+            e_attrs = getattr(est, "st_file_attributes", 0) or 0
+            e_tag = getattr(est, "st_reparse_tag", 0) or 0
+            if (
+                stat.S_ISLNK(est.st_mode)
+                or (e_attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+                or e_tag in (IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK)
+            ):
+                all_planned = False
+                break
+            if os.path.normcase(os.path.abspath(entry.path)) not in planned_removed:
+                all_planned = False
+                break
+        if all_planned:
+            planned_removed.add(key)
+            prunable.append(dir_path)
+    return prunable
+
+
+def _discover_update_lock_paths(
+    source_root: Path,
+    home_resolved: Path,
+    *,
+    target_root: Path | None,
+    tools: list[str] | None,
+    include_global: bool,
+) -> list[Path]:
+    """Collect all candidate target paths (files and ancestor dirs) to lock before reading/verifying the live batch."""
+    paths: list[Path] = []
+    if include_global:
+        selected_specs, _ = _detect_global_tools(home_resolved, tools, for_remove=True)
+        for spec in selected_specs:
+            if spec.plugin_rel_dir is not None:
+                if _rel_path_exists_no_follow(home_resolved, spec.plugin_rel_dir):
+                    _validate_rel_path(home_resolved, spec.plugin_rel_dir, boundary_label="home", expect_file=False)
+                paths.append(_validate_rel_path(home_resolved, spec.plugin_rel_dir / "plugin.json", boundary_label="home", expect_file=True))
+            paths.append(_validate_rel_path(home_resolved, spec.rules_rel_path, boundary_label="home", expect_file=True))
+            if spec.skill_rel_path is not None:
+                sk_path = _validate_rel_path(home_resolved, spec.skill_rel_path, boundary_label="home", expect_file=True)
+                paths.append(sk_path)
+                stop_dir = (home_resolved / spec.plugin_rel_dir) if spec.plugin_rel_dir is not None else (home_resolved / spec.detect_rel_dir)
+                paths.extend(_collect_ancestor_dirs(sk_path, stop_dir))
+    if target_root is not None:
+        dst = target_root.resolve()
+        if _norm_path(dst) == _norm_path(source_root.resolve()):
+            raise ValueError(
+                f"Refusing to update {REPO_NAME} itself ({source_root.resolve()}); pass another project directory via --target."
+            )
+        if not dst.is_dir():
+            raise FileNotFoundError(f"Target project directory does not exist: {dst}")
+        paths.append(_validate_project_rel_path(dst, Path("AGENTS.md"), expect_file=True))
+        try:
+            proj_sk = _validate_project_rel_path(dst, RETIRED_SKILL_PROJECT_REL, expect_file=True)
+            paths.append(proj_sk)
+            paths.extend(_collect_ancestor_dirs(proj_sk, dst))
+        except ValueError:
+            pass
+    return paths
+
+
+def _build_update_plan(
+    source_root: Path,
+    home_resolved: Path,
+    *,
+    target_root: Path | None,
+    tools: list[str] | None,
+    include_global: bool,
+    confirm_delete: bool,
+    stamp: str,
+) -> tuple[UpdatePlan, list[Action]]:
+    """Build a complete, read-only update plan from live disk bytes (never creates or re-appends)."""
+    src = source_root.resolve()
+    agents_src = src / TEMPLATE_REL_PATH
+    if not agents_src.is_file():
+        raise FileNotFoundError(f"Source AGENTS.md template not found: {agents_src}")
+    template_text = agents_src.read_text(encoding="utf-8")
+    current_repo_posix = src.as_posix()
+
+    configured_handoff = load_handoff_config(home_resolved)
+    handoff_rule_ref = configured_handoff.as_posix() if configured_handoff is not None else None
+    handoff_candidates = [handoff_rule_ref] if handoff_rule_ref is not None else []
+
+    targets: list[PlannedTarget] = []
+    visible_actions: list[Action] = []
+    delete_file_entries: list[tuple[Path, Path]] = []
+
+    def _add_target(item: PlannedTarget, *, visible: bool = True) -> None:
+        targets.append(item)
+        if visible:
+            visible_actions.append(item.to_action())
+
+    if include_global:
+        selected_specs, skip_actions = _detect_global_tools(home_resolved, tools, for_remove=True)
+        visible_actions.extend(skip_actions)
+        validated = _preflight_global_specs(home_resolved, selected_specs)
+
+        for spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found in validated:
+            if spec.mode == "antigravity_plugin":
+                assert spec.plugin_rel_dir is not None and plugin_json_dst is not None
+                plugin_dir = home_resolved / spec.plugin_rel_dir
+                ownership = _inspect_antigravity_plugin(
+                    plugin_dir, rules_text, manifest_text, nested_manifest_exists=bool(nested_manifests_found)
+                )
+                pj_exists, pj_sha, _ = _raw_file_sha256(plugin_json_dst)
+                rr_exists, rr_sha, _ = _raw_file_sha256(rules_dst)
+
+                if ownership == "ABSENT":
+                    _add_target(
+                        PlannedTarget("SKIP", "SKIP", rules_dst, "Antigravity plugin not installed (untouched)", "UNMANAGED", False, None),
+                        visible=False,
+                    )
+                    _add_target(
+                        PlannedTarget("SKIP", "SKIP", plugin_json_dst, "Antigravity plugin manifest absent (untouched)", "UNMANAGED", False, None),
+                        visible=False,
+                    )
+                elif ownership == "UNMANAGED_CONFLICT":
+                    conflict_files = list(nested_manifests_found) + [
+                        name
+                        for name, present in (("plugin.json", manifest_text is not None), ("rules/AGENTS.md", rules_text is not None))
+                        if present
+                    ]
+                    detail = f"Existing Antigravity plugin 'fl-ai-universal' is unmanaged (protected; preserved {', '.join(conflict_files)})"
+                    _add_target(PlannedTarget("SKIP", "SKIP", plugin_dir, detail, "CONFLICT", True, None), visible=True)
+                    _add_target(PlannedTarget("SKIP", "SKIP", plugin_json_dst, detail, "CONFLICT", pj_exists, pj_sha), visible=False)
+                    _add_target(PlannedTarget("SKIP", "SKIP", rules_dst, detail, "CONFLICT", rr_exists, rr_sha), visible=False)
+                elif ownership == "HOST_DIR_ONLY":
+                    _add_target(
+                        PlannedTarget("SKIP", "SKIP", rules_dst, "Antigravity plugin dir has no managed rules (untouched)", "UNMANAGED", False, None),
+                        visible=False,
+                    )
+                    _add_target(
+                        PlannedTarget("SKIP", "SKIP", plugin_json_dst, "Antigravity plugin dir has no manifest (untouched)", "UNMANAGED", False, None),
+                        visible=False,
+                    )
+                else:
+                    # MANAGED: per-file authority — never recreate absent files, never reformat equal JSON.
+                    if not pj_exists:
+                        _add_target(
+                            PlannedTarget("SKIP", "SKIP", plugin_json_dst, "Antigravity plugin manifest absent (update does not recreate)", "UNMANAGED", False, None),
+                            visible=False,
+                        )
+                    else:
+                        _add_target(
+                            PlannedTarget("SKIP", "SKIP", plugin_json_dst, "Antigravity plugin manifest already up-to-date", "UP-TO-DATE", True, pj_sha),
+                            visible=True,
+                        )
+
+                    if rules_text is None:
+                        _add_target(
+                            PlannedTarget("SKIP", "SKIP", rules_dst, "Antigravity global rules absent (update does not recreate)", "UNMANAGED", False, None),
+                            visible=True,
+                        )
+                    else:
+                        op, updated_text, detail, code = _evaluate_antigravity_rules_update(
+                            rules_text,
+                            current_repo_posix=current_repo_posix,
+                            template_text=template_text,
+                            handoff_rule_ref=handoff_rule_ref,
+                            handoff_candidates=handoff_candidates,
+                            stamp=stamp,
+                            allow_multi_consolidate=False,
+                            explicit_portable=None,
+                        )
+                        new_b = updated_text.encode("utf-8") if (op == "UPDATE" and updated_text is not None) else None
+                        _add_target(
+                            PlannedTarget(op, "UPDATE" if op == "UPDATE" else "SKIP", rules_dst, detail, code, True, rr_sha, new_bytes=new_b),
+                            visible=True,
+                        )
+
+                if skill_dst is not None:
+                    sk_exists, sk_sha, sk_raw = _raw_file_sha256(skill_dst)
+                    if not sk_exists or sk_raw is None:
+                        _add_target(
+                            PlannedTarget("SKIP", "SKIP", skill_dst, "Retired skill absent", "UNMANAGED", False, None),
+                            visible=False,
+                        )
+                    elif ownership == "UNMANAGED_CONFLICT":
+                        _add_target(
+                            PlannedTarget("SKIP", "SKIP", skill_dst, "Skill inside unmanaged Antigravity plugin preserved", "CONFLICT", True, sk_sha),
+                            visible=False,
+                        )
+                    else:
+                        sk_text = _read_utf8_strict(skill_dst, "Antigravity retired skill file")
+                        sk_op, sk_detail = evaluate_skill_retire(sk_text, retired_legacy_lf_sha256=RETIRED_SKILL_LF_SHA256)
+                        if sk_op == "DELETE-PENDING":
+                            eff_op = "DELETE" if confirm_delete else "DELETE-PENDING"
+                            eff_code = "OK" if confirm_delete else "DELETE-CONFIRM-REQUIRED"
+                            delete_file_entries.append((skill_dst, plugin_dir))
+                            _add_target(
+                                PlannedTarget(eff_op, "DELETE_ELIGIBLE", skill_dst, sk_detail, eff_code, True, sk_sha),
+                                visible=True,
+                            )
+                        else:
+                            code = "USER-MODIFIED" if sk_detail.startswith("USER-MODIFIED") else "UNMANAGED"
+                            _add_target(
+                                PlannedTarget("SKIP", "SKIP", skill_dst, sk_detail, code, True, sk_sha),
+                                visible=True,
+                            )
+                continue
+
+            # Shared user-level global rule file (~/.codex/AGENTS.md, ~/.claude/CLAUDE.md, ~/.gemini/GEMINI.md)
+            rr_exists, rr_sha, _ = _raw_file_sha256(rules_dst)
+            if rules_text is None:
+                _add_target(
+                    PlannedTarget("SKIP", "SKIP", rules_dst, f"{spec.display_name} global rule file absent (update does not create)", "UNMANAGED", False, None),
+                    visible=False,
+                )
+            else:
+                spans, parse_err = _parse_managed_blocks(rules_text)
+                if parse_err is not None:
+                    _add_target(
+                        PlannedTarget(
+                            "SKIP", "SKIP", rules_dst, f"Skipped {spec.display_name} global rules to protect user content: {parse_err}", "CORRUPT-MARKER", True, rr_sha
+                        ),
+                        visible=True,
+                    )
+                elif any(s.header.scope == "__invalid__" for s in spans):
+                    _add_target(
+                        PlannedTarget(
+                            "SKIP", "SKIP", rules_dst, f"USER-MODIFIED: Skipped {spec.display_name} global rules (invalid start marker)", "USER-MODIFIED", True, rr_sha
+                        ),
+                        visible=True,
+                    )
+                else:
+                    global_spans = [s for s in spans if s.is_global]
+                    if not global_spans:
+                        _add_target(
+                            PlannedTarget(
+                                "SKIP", "SKIP", rules_dst, f"No managed global {REPO_NAME} block in {spec.display_name} rules (kept untouched; update never re-appends)", "UNMANAGED", True, rr_sha
+                            ),
+                            visible=True,
+                        )
+                    else:
+                        def _render_shared(_scope: str, mode: str, dt: str) -> str:
+                            s_ref = f"<{REPO_NAME}>" if mode == "portable" else current_repo_posix
+                            h_ref = None if mode == "portable" else handoff_rule_ref
+                            return build_global_managed_block(template_text, s_ref, dt, handoff_dir=h_ref)
+
+                        op, updated, detail, code = _refresh_verified_managed_spans(
+                            rules_text,
+                            spans,
+                            global_spans,
+                            expected_scopes={"global"},
+                            current_repo_posix=current_repo_posix,
+                            current_template_text=template_text,
+                            handoff_candidates=handoff_candidates,
+                            render_block=_render_shared,
+                            stamp=stamp,
+                            label=f"{spec.display_name} global {REPO_NAME} block",
+                            allow_multi_consolidate=False,
+                            explicit_portable=None,
+                        )
+                        new_b = updated.encode("utf-8") if (op == "UPDATE" and updated is not None) else None
+                        _add_target(
+                            PlannedTarget(op, "UPDATE" if op == "UPDATE" else "SKIP", rules_dst, detail, code, True, rr_sha, new_bytes=new_b),
+                            visible=True,
+                        )
+
+            if skill_dst is not None:
+                sk_exists, sk_sha, sk_raw = _raw_file_sha256(skill_dst)
+                if not sk_exists or sk_raw is None:
+                    _add_target(
+                        PlannedTarget("SKIP", "SKIP", skill_dst, "Retired skill absent", "UNMANAGED", False, None),
+                        visible=False,
+                    )
+                else:
+                    sk_text = _read_utf8_strict(skill_dst, f"{spec.display_name} retired skill file")
+                    sk_op, sk_detail = evaluate_skill_retire(sk_text, retired_legacy_lf_sha256=RETIRED_SKILL_LF_SHA256)
+                    if sk_op == "DELETE-PENDING":
+                        eff_op = "DELETE" if confirm_delete else "DELETE-PENDING"
+                        eff_code = "OK" if confirm_delete else "DELETE-CONFIRM-REQUIRED"
+                        delete_file_entries.append((skill_dst, home_resolved / spec.detect_rel_dir))
+                        _add_target(
+                            PlannedTarget(eff_op, "DELETE_ELIGIBLE", skill_dst, sk_detail, eff_code, True, sk_sha),
+                            visible=True,
+                        )
+                    else:
+                        code = "USER-MODIFIED" if sk_detail.startswith("USER-MODIFIED") else "UNMANAGED"
+                        _add_target(
+                            PlannedTarget("SKIP", "SKIP", skill_dst, sk_detail, code, True, sk_sha),
+                            visible=True,
+                        )
+
+    if target_root is not None:
+        dst = target_root.resolve()
+        if _norm_path(dst) == _norm_path(src):
+            raise ValueError(
+                f"Refusing to update {REPO_NAME} itself ({src}); pass another project directory via --target."
+            )
+        if not dst.is_dir():
+            raise FileNotFoundError(f"Target project directory does not exist: {dst}")
+
+        agents_dst = _validate_project_rel_path(dst, Path("AGENTS.md"), expect_file=True)
+        ag_exists, ag_sha, _ = _raw_file_sha256(agents_dst)
+        if not ag_exists:
+            _add_target(
+                PlannedTarget("SKIP", "SKIP", agents_dst, "Project AGENTS.md absent (update does not create)", "UNMANAGED", False, None),
+                visible=True,
+            )
+        else:
+            existing = _read_utf8_strict(agents_dst, "Project AGENTS.md")
+            op, updated_text, detail, code = _evaluate_project_agents_update(
+                existing,
+                current_repo_posix=current_repo_posix,
+                template_text=template_text,
+                stamp=stamp,
+                allow_multi_consolidate=False,
+                allow_markerless_official=True,
+                explicit_portable=None,
+            )
+            new_b = updated_text.encode("utf-8") if (op == "UPDATE" and updated_text is not None) else None
+            _add_target(
+                PlannedTarget(op, "UPDATE" if op == "UPDATE" else "SKIP", agents_dst, detail, code, True, ag_sha, new_bytes=new_b),
+                visible=True,
+            )
+
+        try:
+            proj_skill = _validate_project_rel_path(dst, RETIRED_SKILL_PROJECT_REL, expect_file=True)
+        except ValueError as exc:
+            _add_target(
+                PlannedTarget("SKIP", "SKIP", dst / RETIRED_SKILL_PROJECT_REL, f"Skipped project retired skill path: {exc}", "CONFLICT", False, None),
+                visible=True,
+            )
+            proj_skill = None
+
+        if proj_skill is not None:
+            ps_exists, ps_sha, ps_raw = _raw_file_sha256(proj_skill)
+            if not ps_exists or ps_raw is None:
+                _add_target(
+                    PlannedTarget("SKIP", "SKIP", proj_skill, "Project retired skill absent", "UNMANAGED", False, None),
+                    visible=False,
+                )
+            else:
+                ps_text = _read_utf8_strict(proj_skill, "Project retired skill file")
+                ps_op, ps_detail = evaluate_skill_retire(ps_text, retired_legacy_lf_sha256=RETIRED_SKILL_LF_SHA256)
+                if ps_op == "DELETE-PENDING":
+                    eff_op = "DELETE" if confirm_delete else "DELETE-PENDING"
+                    eff_code = "OK" if confirm_delete else "DELETE-CONFIRM-REQUIRED"
+                    delete_file_entries.append((proj_skill, dst))
+                    _add_target(
+                        PlannedTarget(eff_op, "DELETE_ELIGIBLE", proj_skill, ps_detail, eff_code, True, ps_sha),
+                        visible=True,
+                    )
+                else:
+                    code = "USER-MODIFIED" if ps_detail.startswith("USER-MODIFIED") else "UNMANAGED"
+                    _add_target(
+                        PlannedTarget("SKIP", "SKIP", proj_skill, ps_detail, code, True, ps_sha),
+                        visible=True,
+                    )
+
+    # Explicitly enumerate and digest every parent directory that will become empty after confirmed file deletions (Fork 1B).
+    for dir_path in _compute_prunable_dirs_for_deletions(delete_file_entries):
+        eff_op = "DELETE" if confirm_delete else "DELETE-PENDING"
+        eff_code = "OK" if confirm_delete else "DELETE-CONFIRM-REQUIRED"
+        _add_target(
+            PlannedTarget(
+                eff_op,
+                "DELETE_DIR_ELIGIBLE",
+                dir_path,
+                "Empty directory to remove after confirmed file deletion",
+                eff_code,
+                True,
+                None,
+                is_dir=True,
+            ),
+            visible=True,
+        )
+
+    digest = _compute_plan_digest(targets)
+    status = _classify_plan_status(targets)
+    return UpdatePlan(tuple(targets), digest, status), visible_actions
+
+
+def update_managed(
+    source_root: Path,
+    home_dir: Path,
+    *,
+    target_root: Path | None = None,
+    tools: list[str] | None = None,
+    include_global: bool = True,
+    dry_run: bool = False,
+    expect_plan: str | None = None,
+    confirm_delete: bool = False,
+    stamp: str | None = None,
+) -> UpdateResult:
+    """Lossless update-only entry point: updates ONLY verified managed regions, never re-appends, locks full batch."""
+    if confirm_delete and not expect_plan:
+        raise ValueError("--confirm-delete requires --expect-plan <digest> from a prior --dry-run preview.")
+    if expect_plan is not None and not HEX64_RE.match(expect_plan):
+        raise ValueError("--expect-plan must be a 64-character lowercase hex digest from --update --dry-run.")
+
+    src = source_root.resolve()
+    home_resolved = home_dir.resolve()
+    if not home_resolved.is_dir():
+        raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
+    date_str = stamp or date.today().isoformat()
+
+    if dry_run:
+        plan, actions = _build_update_plan(
+            src,
+            home_resolved,
+            target_root=target_root,
+            tools=tools,
+            include_global=include_global,
+            confirm_delete=False,
+            stamp=date_str,
+        )
+        return UpdateResult(actions=actions, plan_digest=plan.digest, status=plan.status, targets=plan.targets)
+
+    # Non-dry-run: acquire ALL target locks first -> re-read & verify entire plan -> commit writes/deletes -> release locks.
+    lock_paths = _discover_update_lock_paths(
+        src,
+        home_resolved,
+        target_root=target_root,
+        tools=tools,
+        include_global=include_global,
+    )
+    with _acquire_target_locks(home_resolved, lock_paths):
+        live_plan, actions = _build_update_plan(
+            src,
+            home_resolved,
+            target_root=target_root,
+            tools=tools,
+            include_global=include_global,
+            confirm_delete=confirm_delete,
+            stamp=date_str,
+        )
+        if expect_plan is not None and live_plan.digest != expect_plan:
+            raise StalePlanError(
+                f"Target files changed since preview (expected plan {expect_plan[:12]}..., live plan {live_plan.digest[:12]}...); "
+                "aborted entire batch with zero writes and zero deletes. Re-run --update --dry-run to inspect the latest state."
+            )
+
+        # All targets verified in-lock; now execute verified updates, then confirmed file deletes, then confirmed empty dir removals only.
+        for item in live_plan.targets:
+            if item.op == "UPDATE" and item.new_bytes is not None:
+                _atomic_write_bytes(item.path, item.new_bytes)
+        if confirm_delete and expect_plan is not None:
+            for item in live_plan.targets:
+                if item.op == "DELETE" and not item.is_dir:
+                    item.path.unlink()
+            dir_deletes = [item for item in live_plan.targets if item.op == "DELETE" and item.is_dir]
+            for item in sorted(dir_deletes, key=lambda t: (-len(t.path.parts), _norm_path(t.path))):
+                item.path.rmdir()
+
+    return UpdateResult(actions=actions, plan_digest=live_plan.digest, status=live_plan.status, targets=live_plan.targets)
+
+
+def format_update_hints(result: UpdateResult, *, dry_run: bool, confirm_delete: bool) -> list[str]:
+    hints = [f"[PLAN-DIGEST={result.plan_digest}]"]
+    if result.status == "UP-TO-DATE":
+        hints.append("[UPDATE-STATUS=UP-TO-DATE] 所有托管项均已是最新（未安装或用户已删掉托管块的文件保持原样，未新建也未回填）。")
+    elif result.status == "CLEAN":
+        if dry_run:
+            hints.append(
+                f"[UPDATE-STATUS=CLEAN] 全量计划仅含已验证的无损原位更新（零冲突、零自改覆盖、零删除）；"
+                f"可直接附加 --expect-plan {result.plan_digest} 落盘。"
+            )
+        else:
+            hints.append("[UPDATE-STATUS=CLEAN] 已完成全部已验证托管项的无损更新（块外用户内容完整保留）。")
+    else:
+        pending_del_files = sum(1 for t in result.targets if t.op == "DELETE-PENDING" and not t.is_dir)
+        pending_del_dirs = sum(1 for t in result.targets if t.op == "DELETE-PENDING" and t.is_dir)
+        warn_count = sum(
+            1 for t in result.targets if t.reason_code in ("USER-MODIFIED", "MULTI-BLOCK", "CORRUPT-MARKER", "CONFLICT")
+        )
+        parts: list[str] = []
+        if warn_count:
+            parts.append(f"{warn_count} 处检测到用户自改/多块/冲突（已跳过保护，AI 严禁擅自手改覆盖）")
+        if pending_del_files or pending_del_dirs:
+            dir_note = f"及 {pending_del_dirs} 个空目录" if pending_del_dirs else ""
+            parts.append(
+                f"{pending_del_files} 处未改动官方已停用旧文件{dir_note}待确认删除（经用户明确同意后才可附加 --confirm-delete --expect-plan {result.plan_digest} 清理）"
+            )
+        summary = "；".join(parts) if parts else "存在需用户确认项"
+        hints.append(f"[UPDATE-STATUS=NEEDS-CONFIRM] {summary}。")
+    return hints
 
 
 def setup_project(
@@ -1473,7 +3290,8 @@ def setup_project(
         raise FileNotFoundError(f"Target project directory does not exist: {dst}")
 
     date_str = stamp or date.today().isoformat()
-    source_ref = f"<{REPO_NAME}>" if portable else src.as_posix()
+    current_repo_posix = src.as_posix()
+    source_ref = f"<{REPO_NAME}>" if portable else current_repo_posix
     actions: list[Action] = []
 
     has_handoff_mutation = handoff_dir is not None or clear_handoff_dir
@@ -1503,7 +3321,7 @@ def setup_project(
 
     agents_existed_before = agents_dst.is_file()
 
-    # 1. AGENTS.md (create if missing; append/update delimited block; full copies skip unless --force)
+    # 1. AGENTS.md (create if missing; update verified managed block / legacy full; append when unmarked)
     agents_src = src / TEMPLATE_REL_PATH
     if not agents_src.is_file():
         raise FileNotFoundError(f"Source AGENTS.md template not found: {agents_src}")
@@ -1518,43 +3336,38 @@ def setup_project(
         )
     else:
         # Read raw bytes / UTF-8 without newline translation so mixed LF/CRLF outside managed edits stay exact.
-        existing = agents_dst.read_bytes().decode("utf-8")
-        if FULL_MARKER_PREFIX in existing:
-            if force:
-                new_content = build_full_agents_content(template_text, source_ref, date_str)
-                if _normalize_ignoring_date(existing) != _normalize_ignoring_date(new_content):
-                    if not dry_run:
-                        _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
-                    actions.append(Action("UPDATE", str(agents_dst), "Refreshed full fl-ai-universal AGENTS.md (--force)"))
-                else:
-                    actions.append(Action("SKIP", str(agents_dst), "Already initialized from fl-ai-universal"))
-            else:
+        existing = _read_utf8_strict(agents_dst, "Project AGENTS.md")
+        full_markers, _ = _find_standalone_full_markers(existing)
+        if force and full_markers:
+            _, body_no_bom = _split_bom(existing)
+            marker_date = full_markers[0][2] if (len(full_markers) == 1 and full_markers[0][3] and full_markers[0][2]) else None
+            same_date_full = (
+                build_full_agents_content(template_text, source_ref, marker_date)
+                if marker_date is not None
+                else None
+            )
+            if same_date_full is not None and body_no_bom.replace("\r\n", "\n") == same_date_full:
                 actions.append(Action("SKIP", str(agents_dst), "Already initialized from fl-ai-universal"))
-        else:
-            proj_spans, proj_parse_err = _parse_managed_blocks(existing)
-            if proj_parse_err is not None:
-                actions.append(
-                    Action(
-                        "SKIP",
-                        str(agents_dst),
-                        f"Skipped AGENTS.md to protect user content: {proj_parse_err}",
-                    )
-                )
-            elif proj_spans:
-                updated = _refresh_managed_spans(existing, proj_spans, build_append_agents_block(source_ref, date_str))
-                if updated is None:
-                    actions.append(Action("SKIP", str(agents_dst), "Existing fl-ai-universal appended block is up-to-date"))
-                else:
-                    if not dry_run:
-                        _atomic_write_bytes(agents_dst, updated.encode("utf-8"))
-                    actions.append(
-                        Action(
-                            "UPDATE",
-                            str(agents_dst),
-                            "Updated managed fl-ai-universal block in place (preserved all surrounding bytes)",
-                        )
-                    )
             else:
+                new_content = build_full_agents_content(template_text, source_ref, date_str)
+                if not dry_run:
+                    _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
+                actions.append(Action("UPDATE", str(agents_dst), "Refreshed full fl-ai-universal AGENTS.md (--force)"))
+        else:
+            op, updated_text, detail, code = _evaluate_project_agents_update(
+                existing,
+                current_repo_posix=current_repo_posix,
+                template_text=template_text,
+                stamp=date_str,
+                allow_multi_consolidate=True,
+                allow_markerless_official=False,
+                explicit_portable=(True if portable else None),
+            )
+            if op == "UPDATE" and updated_text is not None:
+                if not dry_run:
+                    _atomic_write_bytes(agents_dst, updated_text.encode("utf-8"))
+                actions.append(Action("UPDATE", str(agents_dst), detail))
+            elif code == "UNMANAGED":
                 block = build_append_agents_block(source_ref, date_str)
                 if existing == "" or existing.endswith("\n\n") or existing.endswith("\r\n\r\n"):
                     sep = ""
@@ -1574,6 +3387,8 @@ def setup_project(
                         f"Preserved existing AGENTS.md and appended dated {REPO_NAME} section ({date_str})",
                     )
                 )
+            else:
+                actions.append(Action("SKIP", str(agents_dst), detail))
 
     # 2. Retired human-sync-gate skill: report only; project copies are removed manually.
     try:
@@ -1703,10 +3518,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Cleanly remove global fl-ai-universal rules, Antigravity plugin, and retired official skills without harming user rules",
     )
+    scope_group.add_argument(
+        "--update",
+        action="store_true",
+        help="Lossless update-only mode: refresh ONLY verified managed global rules (and optional --target project) without creating, re-appending, or overwriting user edits",
+    )
     parser.add_argument(
         "--global-tools",
         default=None,
-        help="Comma-separated global tools (auto, antigravity, codex, claude, gemini); valid only with --global/--remove-global",
+        help="Comma-separated global tools (auto, antigravity, codex, claude, gemini; plus 'none' with --update); valid only with --global/--remove-global/--update",
+    )
+    parser.add_argument(
+        "--expect-plan",
+        default=None,
+        help="With --update: 64-hex [PLAN-DIGEST] from --update --dry-run; aborts whole batch with zero writes if any target changed",
+    )
+    parser.add_argument(
+        "--confirm-delete",
+        action="store_true",
+        help="With --update --expect-plan <digest>: authorize removing verified untouched official retired files listed in the preview",
     )
     parser.add_argument("--home", default=None, help=argparse.SUPPRESS)  # test isolation only
     parser.add_argument("--dry-run", action="store_true", help="Preview planned actions without writing files")
@@ -1734,7 +3564,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Refresh a full AGENTS.md copy (--target) or overwrite an unmanaged Antigravity plugin (--global)",
+        help="Refresh a full AGENTS.md copy (--target) or overwrite an unmanaged Antigravity plugin (--global); forbidden with --update",
     )
     args = parser.parse_args(argv)
 
@@ -1743,6 +3573,55 @@ def main(argv: list[str] | None = None) -> int:
     has_handoff_action = args.handoff_dir is not None or args.clear_handoff_dir
     home_dir = Path(args.home) if args.home is not None else Path.home()
     prefix = "[DRY-RUN] " if args.dry_run else ""
+
+    if not args.update and (args.expect_plan is not None or args.confirm_delete):
+        print("[ERROR] --expect-plan and --confirm-delete can only be used with --update.", file=sys.stderr)
+        return 2
+
+    if args.update:
+        if args.force:
+            print("[ERROR] --update forbids --force (update mode never force-overwrites user content).", file=sys.stderr)
+            return 2
+        if args.portable:
+            print("[ERROR] --update forbids --portable (update mode preserves each managed block's existing mode).", file=sys.stderr)
+            return 2
+        if args.exclude_local_git or has_handoff_action:
+            print("[ERROR] --update cannot be combined with --exclude-local-git, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
+            return 2
+        if args.confirm_delete and not args.expect_plan:
+            print("[ERROR] --confirm-delete requires --expect-plan <digest> from a prior --update --dry-run.", file=sys.stderr)
+            return 2
+        if args.dry_run and (args.expect_plan is not None or args.confirm_delete):
+            print("[ERROR] --dry-run cannot be combined with --expect-plan or --confirm-delete.", file=sys.stderr)
+            return 2
+        try:
+            requested_tools = _parse_global_tools_arg(args.global_tools, allow_none=True)
+            include_global = requested_tools != []
+            if not include_global and not args.target:
+                print("[ERROR] --update --global-tools none requires --target <project>.", file=sys.stderr)
+                return 2
+            result = update_managed(
+                source_root,
+                home_dir,
+                target_root=Path(args.target) if args.target else None,
+                tools=requested_tools if include_global else None,
+                include_global=include_global,
+                dry_run=args.dry_run,
+                expect_plan=args.expect_plan,
+                confirm_delete=args.confirm_delete,
+            )
+        except StalePlanError as exc:
+            print(f"[PLAN-STALE] {exc}", file=sys.stderr)
+            return 2
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+
+        for act in result.actions:
+            print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
+        for hint in format_update_hints(result, dry_run=args.dry_run, confirm_delete=args.confirm_delete):
+            print(hint)
+        return 0
 
     if is_global_mode:
         if args.target is not None:
