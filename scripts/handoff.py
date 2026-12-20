@@ -696,7 +696,7 @@ def _build_relay_cmd(
     del prev_file_name  # Retained for signature compatibility; do not nudge full reread of prior docs.
     multi_agent_ref = _format_cmd_path((tool_repo_root / "multi-agent.md").as_posix())
     safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
-    file_ref = target_file.as_posix()
+    read_scope = f"请完整读取 {target_file.as_posix()}，历史稿按缺口补读。"
     root_ref = handoff_root.as_posix()
     repo_ref = repo_root.as_posix() if repo_root is not None else "<目标仓库路径>"
     repo_cmd_ref = _format_cmd_path(repo_root.as_posix()) if repo_root is not None else "<目标仓库路径>"
@@ -705,7 +705,7 @@ def _build_relay_cmd(
         next_name = f"{next_seq_after:02d}-codereview-<你的模型名>.md"
         next_full = (target_file.parent / next_name).as_posix()
         return (
-            f"请读取 {file_ref}，对照原需求（<若汇报顶部未写，补 1 句原话或出处；已写可删>）与 {repo_ref} 实际改动"
+            f"{read_scope}对照原需求（<若汇报顶部未写，补 1 句原话或出处；已写可删>）与 {repo_ref} 实际改动"
             f"（先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd_ref}）做独立复审，"
             f"把复审意见新建写入 {next_full}。\n\n"
             "要求：\n"
@@ -718,7 +718,7 @@ def _build_relay_cmd(
         next_name = f"{next_seq_after:02d}-discuss-<你的模型名>.md"
         next_full = (target_file.parent / next_name).as_posix()
         return (
-            f"请读取 {file_ref}，围绕其中议题与分歧参与研讨（仅质疑具体事实时按需抽查 {repo_ref} 相关片段，无需通读全仓），"
+            f"{read_scope}围绕其中议题与分歧参与研讨（仅质疑具体事实时按需抽查 {repo_ref} 相关片段，无需通读全仓），"
             f"把独立意见新建写入 {next_full}。\n\n"
             "要求：\n"
             f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只研讨，不写码。\n"
@@ -729,7 +729,7 @@ def _build_relay_cmd(
         next_name = f"{next_seq_after:02d}-review-<你的模型名>.md"
         next_full = (target_file.parent / next_name).as_posix()
         return (
-            f"请读取 {file_ref}，仅围绕其中触发前置门禁的假设/焦点按需核查 {repo_ref} 相关调用点（不扫全仓、不审微观行号细节），"
+            f"{read_scope}仅围绕其中触发前置门禁的假设/焦点按需核查 {repo_ref} 相关调用点（不扫全仓、不审微观行号细节），"
             f"把复核意见新建写入 {next_full}。\n\n"
             "要求：\n"
             f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审核，不写码。\n"
@@ -738,7 +738,7 @@ def _build_relay_cmd(
             "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
         )
     return (
-        f"请读取 {file_ref}，按 {multi_agent_ref} 仅围绕其中未解除的 🔴 阻断项或待决分歧，"
+        f"{read_scope}按 {multi_agent_ref} 仅围绕其中未解除的 🔴 阻断项或待决分歧，"
         f"按需核查 {repo_ref} 相关片段后处理；续轮写明「1 句当前有效结论 + 本次变化」"
         f"（不改前序交接文件，严禁读取/列举 {root_ref} 上层目录）。"
     )

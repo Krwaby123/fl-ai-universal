@@ -604,6 +604,15 @@ class HandoffTest(unittest.TestCase):
             self.assertIn("1 句当前有效结论 + 本次变化", p_ret.stdout)
             self.assertNotIn("结合", p_ret.stdout)
 
+            # Only the new draft is required, even when an older handoff exists.
+            for result in (p_impl, p_fix, p_gate, p_disc, p_ret):
+                target = result.stdout.split("[NEXT-FILE] ", 1)[1].splitlines()[0]
+                with self.subTest(target=target):
+                    card = result.stdout.partition("[RELAY-CMD]\n")[2]
+                    self.assertTrue(card.startswith(f"请完整读取 {target}，历史稿按缺口补读。"))
+                    if result is not p_impl:
+                        self.assertNotIn("01-impl-gemini.md", card)
+
 
 if __name__ == "__main__":
     unittest.main()
