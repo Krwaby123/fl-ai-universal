@@ -1197,6 +1197,7 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
 class LosslessUpdateTest(unittest.TestCase):
     """Exhaustive boundary tests for lossless --update, forward-replay, plan-digest, locking, and SKILL.md."""
 
+    # Resolve temp roots like setup does so Windows 8.3 aliases never enter fixtures or expected paths.
     def _make_fake_source(self, base: Path, *, rule4_extra: str = "") -> Path:
         src = base / "src_repo"
         (src / "templates").mkdir(parents=True)
@@ -1208,7 +1209,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_blocker1_mixed_path_legacy_block_and_portable_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             home.mkdir()
             proj = base / "proj"
@@ -1272,7 +1273,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_blocker2_stale_plan_aborts_whole_batch_and_never_overwrites_outer_edits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             (home / ".codex").mkdir(parents=True)
             (home / ".claude").mkdir(parents=True)
@@ -1335,7 +1336,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_fork1b_confirmed_delete_and_stale_abort_on_edited_retired_skill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             (home / ".codex").mkdir(parents=True)
             proj = base / "proj"
@@ -1450,7 +1451,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_fork2a_legacy_full_prefix_migration_second_update_and_2b_fallbacks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             home.mkdir()
             src = self._make_fake_source(base / "repo")
@@ -1519,7 +1520,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_antigravity_per_file_authority_outer_user_rules_and_handoff_purity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             (home / ".gemini" / "config").mkdir(parents=True)
             (home / ".codex").mkdir(parents=True)
@@ -1627,7 +1628,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_update_cli_rejections_moved_block_multiblock_and_lock_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             (home / ".codex").mkdir(parents=True)
             proj = base / "proj"
@@ -1715,7 +1716,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
     def test_legacy_antigravity_full_migration_multiblock_edited_second_and_lock_serialization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             home = base / "home"
             (home / ".gemini" / "config").mkdir(parents=True)
             (home / ".codex").mkdir(parents=True)
