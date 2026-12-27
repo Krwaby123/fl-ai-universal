@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from unittest import mock
 
@@ -454,7 +455,7 @@ class HandoffTest(unittest.TestCase):
             home, repo, root = base / "home", base / "repo", base / "handoff"
             home.mkdir()
             repo.mkdir()
-            for body in ("", " \t\n　", "\ufeff\n"):
+            for body in ("", " \t\n　", "\ufeff\n", "\n\ufeff\n", "\ufeff \t\ufeff"):
                 with self.subTest(body=body):
                     result = _run_handoff(
                         "next", "--dir", str(root), "--home", str(home), "--repo", str(repo),
@@ -507,6 +508,91 @@ class HandoffTest(unittest.TestCase):
                     self.assertTrue(marker and card.startswith("请完整读取"))
                     self.assertNotIn("第二行只存盘", result.stdout)
                     self.assertEqual(body.encode(), (root / task / f"{seq:02d}-review-claude.md").read_bytes())
+
+    def test_input_file_preserves_utf8_body_and_skips_shell_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo, root = base / "my repo", base / "handoff"
+            repo.mkdir()
+            task = "2026-12-27-file"
+            common = ("next", "--dir", str(root), "--repo", str(repo), "--task", task,
+                      "--stage", "fix", "--model", "gpt", "--home", str(base / "home"))
+            env = {key: str(base) for key in ("TEMP", "TMP", "TMPDIR")}
+            scratch = base / "ai-scratch" / repo.name
+            scratch.mkdir(parents=True)
+            body = "# Code Review\r\n中文正文，保留问号 ???\r\nUnverified: none".encode()
+            for seq, folder in enumerate((repo, scratch), 1):
+                source = folder / "中文 草稿.md"
+                original = (b"\xef\xbb\xbf" if seq == 1 else b"") + body
+                source.write_bytes(original)
+                args = (*common, "--input-file", str(source))
+                preview = _run_handoff(*args, "--dry-run", env_extra=env)
+                self.assertEqual(0, preview.returncode, preview.stderr)
+                self.assertNotIn("[FIRST-LINE]", preview.stdout)
+                target = root / task / f"{seq:02d}-fix-gpt.md"
+                self.assertFalse(target.exists())
+                result = _run_handoff(*args, env_extra=env)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("[FIRST-LINE] # Code Review\n[LAST-LINE] Unverified: none", result.stdout)
+                self.assertEqual(body, target.read_bytes())
+                self.assertEqual(original, source.read_bytes())
+
+    def test_input_file_rejects_invalid_or_out_of_scope_drafts_before_allocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo, root = base / "repo", base / "handoff"
+            repo.mkdir()
+            args = ("next", "--dir", str(root), "--repo", str(repo), "--task", "2026-12-27-file",
+                    "--stage", "fix", "--model", "gpt", "--input-file")
+            source = repo / "draft.md"
+            outside = base / "outside"
+            outside.mkdir()
+            secret = outside / source.name
+            secret.write_bytes(b"OUTSIDE_BODY")
+            bad = [(str(secret),), (str(repo),), (str(source), "--write-stdin")]
+            if _create_dir_link(repo / "link", outside):
+                bad.append((str(repo / "link" / source.name),))
+            for payload in (b"", b"# OK\n\xff", "\n\ufeff \t\n".encode()):
+                source.write_bytes(payload)
+                result = _run_handoff(*args, str(source))
+                self.assertEqual(2, result.returncode)
+                self.assertIn("--input-file requires", result.stderr)
+                self.assertFalse(root.exists())
+            source.write_text("valid", encoding="utf-8")
+            for extra in bad:
+                with self.subTest(extra=extra):
+                    result = _run_handoff(*args, *extra)
+                    self.assertEqual(2, result.returncode)
+                    self.assertNotIn("OUTSIDE_BODY", result.stdout + result.stderr)
+                    self.assertFalse(root.exists())
+
+    def test_concurrent_writers_recheck_numbers_after_lock_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+            base = Path(tmp).resolve()
+            task = "2026-12-27-concurrent"
+            folder = base / "handoff" / task
+            folder.mkdir(parents=True)
+            (folder / "01-impl-gpt.md").write_bytes(b"original")
+            common = ("next", "--dir", str(folder.parent), "--home", str(base / "home"),
+                      "--task", task, "--stage", "codereview", "--write-stdin")
+            with ho._task_write_lock(folder):
+                # Launch two real CLIs while a third writer still owns the task.
+                jobs = {name: pool.submit(_run_handoff, *common, "--model", name, stdin_text=name)
+                        for name in ("claude", "gemini")}
+                with self.assertRaises(TimeoutError):
+                    jobs["claude"].result(timeout=0.5)
+                self.assertFalse(jobs["gemini"].done())
+                (folder / "02-ideas-gpt.md").write_bytes(b"intervening")
+            numbers = []
+            for name, job in jobs.items():
+                result = job.result(timeout=15)
+                self.assertEqual(0, result.returncode, result.stderr)
+                written = Path(result.stdout.partition("[NEXT-FILE] ")[2].splitlines()[0])
+                self.assertEqual(name.encode(), written.read_bytes())
+                numbers.append(written.name.split("-")[0])
+            self.assertEqual(["03", "04"], sorted(numbers))
+            self.assertEqual(b"original", (folder / "01-impl-gpt.md").read_bytes())
+            self.assertEqual(b"intervening", (folder / "02-ideas-gpt.md").read_bytes())
 
     def test_write_stdin_size_warn_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -622,91 +708,64 @@ class HandoffTest(unittest.TestCase):
                     target = result.stdout.partition("[NEXT-FILE] ")[2].splitlines()[0]
                     card = result.stdout.partition("[RELAY-CMD]\n")[2]
                     self.assertTrue(card.startswith(f"请完整读取 {target}，历史稿按缺口补读。"))
-                    self.assertNotIn("可对照前序", card)
-                    self.assertNotIn("结合", card)
                     if not is_main:
                         self.assertNotIn("01-impl-gemini.md", card)
-                    self.assertIn("无新增不凑稿", card)
-                    self.assertIn("不另开任务", card)
+                    self.assertIn((REPO_ROOT / "multi-agent.md").as_posix(), card)
+                    self.assertIn("第一至三章", card)
+                    self.assertIn("不改前序交接文件", card)
                     self.assertIn(f"严禁读取/列举 {root.as_posix()} 上层目录及无关目录", card)
-                    self.assertRegex(card, r"UTF-8.+核对 \[FIRST-LINE\] 和 \[LAST-LINE\]")
-                    if stage != "discuss":
-                        self.assertIn("其他模型不能替负责人授权", card)
-                        self.assertIn("已获批准不再追问", card)
-                        self.assertIn("停受影响的步骤", card)
-                        self.assertRegex(card, r"假设错了要别人同改.+对外接口、默认输出.+推翻主实现.+开工门禁")
+                    self.assertIn("无新增不凑稿", card)
                     if not target_stage:
-                        self.assertIn("未解除的 🔴 阻断项", card)
-                        self.assertIn("1 句当前有效结论 + 本次变化", card)
-                        self.assertIn("不改前序交接文件", card)
-                        self.assertRegex(card, r"开工前.+plan 稿.+另一模型评估")
-                        self.assertIn("小问题不停工", card)
-                        self.assertRegex(card, r"开工后.+负责人的聊天汇报.+下一棒短卡")
-                        self.assertRegex(card, r"负责人本轮交办：<同意开工的方案或采纳的建议.+无则删>")
-                        self.assertIn("出稿方按结论代拟", card)
-                        self.assertIn("负责人转发即同意代拟的交办内容", card)
-                        self.assertIn("门禁事项不代拟，转发不算批准，须等负责人明说", card)
-                        self.assertIn("待负责人拍板的事项，拿到决定后再动", card)
-                        self.assertIn("新发现或建议同时写进下一棒短卡", card)
+                        header = result.stdout.split("[RELAY-CMD]")[0]
+                        self.assertIn("[给出稿方]", header)
+                        self.assertNotIn("[给出稿方]", card)
+                        self.assertNotIn("无则删", card)
+                        self.assertIn("负责人本轮交办：无", card.splitlines())
+                        self.assertIn("转发即同意代拟的交办内容", card)
+                        self.assertIn("门禁事项不代拟，转发不算批准", card)
+                        self.assertIn("未解除的 🔴", card)
+                        self.assertIn("下一棒短卡", card)
+                        self.assertNotIn(" next ", card)
                         continue
 
                     self._relay_next_args(card, SCRIPTS_DIR / "handoff.py", root, repo, task, target_stage)
                     self.assertIn("预计 02" if is_main else "预计 03", card)
                     self.assertIn("严格只读目标仓库", card)
-                    self.assertIn("不修改前序交接文件", card)
                     self.assertIn("负责人已拍板豁免项", card)
-                    self.assertNotIn("先写想法稿", card)
+                    self.assertIn("--input-file", card)
                     if stage == "discuss":
                         self.assertIn("仅新建本轮研讨稿", card)
-                        self.assertIn("只研讨，不写码", card)
-                        self.assertIn("无需通读全仓", card)
-                        self.assertIn("1 句当前有效结论 + 本次变化", card)
+                        self.assertNotIn("首行三选一", card)
                         continue
-
                     self.assertIn("仅新建本轮复审稿", card)
                     self.assertIn("对照原需求", card)
-                    self.assertIn("在聊天里用大白话告诉负责人", card)
-                    self.assertIn("不扫全仓", card)
-                    self.assertNotIn("只前置讨论该假设", card)
                     if target_stage == "review":
-                        self.assertIn("前置门禁", card)
-                        self.assertIn("改动建议", card)
                         self.assertIn("验收项", card)
-                        self.assertIn("不因此标红", card)
-                        continue
+                        self.assertNotIn("safe_diff.py", card)
+                    else:
+                        self.assertIn(f'--repo "{repo.as_posix()}"', card)
+                        self.assertIn("safe_diff.py", card)
+                        self.assertIn("反例", card)
+                        self.assertIn("新发现", card)
 
-                    self.assertIn("safe_diff.py", card)
-                    self.assertIn(f'--repo "{repo.as_posix()}"', card)
-                    for token in ("TRUNCATED", "Omitted", "[OUTPUT CAPPED …]", "--max-bytes", "--max-file-lines", "Drill-down"):
-                        self.assertIn(token, card)
-                    self.assertRegex(card, r"Mode=GIT.+Scan=COMPLETE.+补看完.+未验项")
-                    self.assertIn("请一并评估主写方新发现的问题或改动建议：<逐条一句；无则删>", card)
-                    self.assertIn("原话或出处", card)
-                    self.assertIn("追查 1 处", card)
-                    self.assertIn("独立风险", card)
-                    self.assertIn("在授权内核实", card)
-                    self.assertIn("无其他实质疑点即止", card)
-                    self.assertNotIn("查清即止", card)
-
-    def test_review_cards_distinguish_missing_required_evidence_from_defects(self) -> None:
+    def test_review_cards_keep_both_blockers_and_link_to_detailed_checks(self) -> None:
         root = Path("handoff")
         for stage in ("impl", "fix", "plan", "gate", "s3"):
             with self.subTest(stage=stage):
                 card = ho._build_relay_cmd(REPO_ROOT, root, root / "task" / f"01-{stage}-gpt.md", stage, 2)
-                self.assertIn("首行三选一：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行", card)
-                self.assertRegex(card, r"主流程真漏洞，或决定本轮放行的条件在授权内仍无法核实，标 🔴")
-                for phrase in ("触发条件", "约定", "证据", "解除条件", "为何决定", "缺什么", "为何拿不到", "补到什么"):
-                    self.assertIn(phrase, card)
-                self.assertIn("不断言已有缺陷", card)
-                self.assertIn("不凭猜测", card)
-                self.assertRegex(card, r"不(?:决定|影响)本轮放行.{0,16}未验项")
-                self.assertRegex(card, r"低概率.{0,40}🟡")
-                self.assertIn("补一引三", card)
-                self.assertIn("尚未获批的门禁事项交负责人拍板，不得降为备注", card)
-                self.assertRegex(card, r"待负责人拍板的事项单列.{0,30}决定本轮放行的标 🔴")
-                self.assertIn("没有其他阻断时标 🟡", card)
+                for light in ("✅ 同意放行", "🟡 带已知边界放行", "🔴 暂不放行"):
+                    self.assertIn(light, card)
+                self.assertRegex(card, r"主流程真漏洞或本轮放行关键条件在授权内仍无法核实，标 🔴")
+                self.assertIn("缺证不断言已有漏洞", card)
+                self.assertIn("待负责人拍板", card)
                 self.assertIn("本轮未验项", card)
-                self.assertRegex(card, "只审(?:核，)?不写码")
+
+        # These details belong to the required reading, not to every forwarded card.
+        rules = (REPO_ROOT / "multi-agent.md").read_text(encoding="utf-8").split("## 四、")[0]
+        for token in ("TRUNCATED", "Omitted", "OUTPUT CAPPED", "Drill-down", "Mode=GIT", "Scan=COMPLETE",
+                      "缺什么证据", "为何拿不到", "补到什么结果", "其他模型点头无效", "不得降为备注",
+                      "不在中途弹窗提问", "新发现或建议同时写进下一棒短卡"):
+            self.assertIn(token, rules)
 
     def test_same_card_allocates_at_write_time_even_with_intervening_ideas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -738,6 +797,9 @@ class HandoffTest(unittest.TestCase):
             self.assertNotIn("请完整读取", card)
             self.assertNotIn("未解除的 🔴", card)
             self.assertNotIn("--write-stdin", card)
+            only_ideas = run("latest", *common, "--read-main")
+            self.assertIn("[LATEST-MAIN] (none)", only_ideas)
+            self.assertNotIn("=== CONTENT:", only_ideas)
             main = write("impl", "main")
             self.assertIn("02-impl-gpt.md", main)
             self.assertIn(f'"{(tools / "safe_diff.py").as_posix()}" --repo "{repo.as_posix()}"', main)
@@ -748,6 +810,13 @@ class HandoffTest(unittest.TestCase):
 
             # Both reviewers receive exactly the same card. An extra note already took its estimated number.
             write("ideas", "after")
+            latest = run("latest", *common, "--read")
+            self.assertIn("=== CONTENT: 03-ideas-gpt.md ===\nafter", latest)
+            self.assertIn("[LATEST-MAIN] 02-impl-gpt.md", latest)
+            main_only = run("latest", *common, "--read-main")
+            self.assertIn("[NEXT-SEQ] 04", main_only)
+            self.assertIn("=== CONTENT: 02-impl-gpt.md ===\nmain", main_only)
+            self.assertNotIn("\nafter", main_only)
             for seq, model in ((4, "claude"), (5, "gemini")):
                 output = run(*(model if arg == "<你的模型名>" else arg for arg in args), body=model)
                 self.assertIn(f"{seq:02d}-codereview-{model}.md", output)

@@ -15,6 +15,7 @@ Mechanically enforces:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -24,7 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 sys.dont_write_bytecode = True
 
@@ -58,6 +59,7 @@ DEFAULT_HANDOFF_DIR_NAME = ".fl-ai-handoff"
 HANDOFF_CONFIG_REL_PATH = Path(".config") / REPO_NAME / "handoff.json"
 HANDOFF_ENV_VAR = "FL_AI_HANDOFF_DIR"
 TASK_META_FILENAME = ".handoff-meta.json"
+TASK_LOCK_FILENAME = ".handoff.lock"
 DEFAULT_MAX_OUTPUT_BYTES = 12288
 SIZE_WARN_BYTES = 8192
 MAX_META_BYTES = 65536
@@ -220,6 +222,23 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def _task_write_lock(task_dir: Path) -> Iterator[None]:
+    """Serialize allocation and publication. Keep the file so waiters lock the same object."""
+    path = _validate_rel_inside_root(task_dir, Path(TASK_LOCK_FILENAME), boundary_label="handoff task")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # Both operating systems release this lock on close, including process exit.
 
 
 def _create_file_exclusive(path: Path, data: bytes) -> None:
@@ -513,12 +532,14 @@ def _normalize_slug(raw: str) -> str:
     return cleaned
 
 
-def _list_numbered_files(task_dir: Path) -> list[NumberedFile]:
+def _list_numbered_files(task_dir: Path, *, strict: bool = False) -> list[NumberedFile]:
     root_resolved = task_dir.resolve()
     items: list[NumberedFile] = []
     try:
         entries = list(os.scandir(root_resolved))
     except OSError:
+        if strict:
+            raise
         return items
     for entry in entries:
         if entry.name.startswith("."):
@@ -529,6 +550,8 @@ def _list_numbered_files(task_dir: Path) -> list[NumberedFile]:
         try:
             st = entry.stat(follow_symlinks=False)
         except OSError:
+            if strict:
+                raise
             continue
         if _is_unsafe_entry_stat(st) is not None or not stat.S_ISREG(st.st_mode):
             continue
@@ -536,6 +559,8 @@ def _list_numbered_files(task_dir: Path) -> list[NumberedFile]:
         try:
             resolved = file_path.resolve()
         except OSError:
+            if strict:
+                raise
             continue
         if not _is_within_dir(root_resolved, resolved) or _norm_path(resolved.parent) != _norm_path(root_resolved):
             continue
@@ -703,81 +728,61 @@ def _build_relay_cmd(
     root_ref = handoff_root.as_posix()
     repo_ref = repo_root.as_posix() if repo_root is not None else "<目标仓库路径>"
     multi_agent_ref = _format_cmd_path((tool_repo_root / "multi-agent.md").as_posix())
-    read_scope = f"请完整读取 {target_file.as_posix()}，历史稿按缺口补读。"
-    boundary = f"严禁读取/列举 {root_ref} 上层目录及无关目录"
-    gate = (
-        "可能触及未授权资源或造成不可逆影响，或假设错了要别人同改（如对外接口、默认输出）或会推翻主实现，均属开工门禁。"
-        "尚未获批时只停受影响的步骤，确认边界或隔离。已获批准不再追问，其他模型不能替负责人授权。"
+    read_scope = (
+        f"请完整读取 {target_file.as_posix()}，历史稿按缺口补读。\n"
+        f"先完整读 {multi_agent_ref} 第一至三章，按角色执行。"
     )
-    encoding_note = "用 UTF-8 管道传入正文（Windows PowerShell 5.1 默认会丢中文），写后核对 [FIRST-LINE] 和 [LAST-LINE]。"
-    ideas = "有新想法随本轮获准稿件简记来源、理由和待验证点，无新增不凑稿，不另开任务。"
-    exemption = "尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
-
+    boundary = f"不改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录。"
     if stage in ("impl", "fix"):
-        reply_stage, draft, role = "codereview", "复审稿", "只审不写码"
+        reply_stage = "codereview"
     elif stage in ("plan", "s3", "gate"):
-        reply_stage, draft, role = "review", "复审稿", "只审核，不写码"
+        reply_stage = "review"
     elif stage == "discuss":
-        reply_stage, draft, role = "discuss", "研讨稿", "只研讨，不写码"
+        reply_stage = "discuss"
     else:
+        # Returning a review does not imply that more work or a fix was authorized.
         return (
-            f"{read_scope}按 {multi_agent_ref} 只处理未解除的 🔴 阻断项、待决分歧和负责人本轮交办的事项。"
-            "负责人本轮交办：<同意开工的方案或采纳的建议，由出稿方按结论代拟，在聊天里说明转发的含义；无则删>。"
-            "负责人转发即同意代拟的交办内容。门禁事项不代拟，转发不算批准，须等负责人明说。待负责人拍板的事项，拿到决定后再动。"
-            f"按需核查 {repo_ref} 相关片段。"
-            f"不改前序交接文件，{boundary}。{gate}"
-            "开工前发现影响做法的问题或更好方案，先用 plan 稿列问题、理由和改动建议，结束本轮，由负责人交另一模型评估。不影响做法的小问题不停工。"
-            "开工后先做完能做的，不中途弹窗提问。问题、建议和待拍板事项在给负责人的聊天汇报里用大白话说明理由。"
-            f"新发现或建议同时写进下一棒短卡，待拍板事项在稿中单列。{encoding_note}"
-            f"续轮只写「1 句当前有效结论 + 本次变化」。{ideas}"
+            f"{read_scope}\n"
+            "负责人本轮交办：无\n"
+            "负责人转发即同意代拟的交办内容。门禁事项不代拟，转发不算批准，须等负责人明说。\n"
+            f"在 {repo_ref} 只处理未解除的 🔴 阻断项、待决分歧和本轮交办。待拍板事项先等决定，其他能做的先做完。\n"
+            f"{boundary}\n"
+            "新发现或建议同时写进聊天汇报和下一棒短卡。有新想法随稿简记，无新增不凑稿。"
         )
 
-    # Another author may write first. Only 'next' chooses the actual filename.
     handoff_ref = _format_cmd_path((tool_repo_root / "scripts" / "handoff.py").as_posix())
     repo_cmd = _format_cmd_path(repo_ref)
-    write = (
-        f"{draft}用下列命令新建，编号以输出为准（预计 {next_seq_after:02d}）。{encoding_note}\n"
-        f"python -X utf8 {handoff_ref} next --dir {_format_cmd_path(root_ref)} --repo {repo_cmd} "
-        f"--task {_format_cmd_path(target_file.parent.name)} --stage {reply_stage} --model <你的模型名> --write-stdin\n"
-    )
-    scope = f"严格只读目标仓库，不改代码与仓库文档，不修改前序交接文件，{boundary}，仅新建本轮{draft}；{role}。"
+    draft = "研讨稿" if reply_stage == "discuss" else "复审稿"
+    lines = [
+        read_scope,
+        f"严格只读目标仓库，仅新建本轮{draft}。{boundary}",
+    ]
     if reply_stage == "discuss":
-        return (
-            f"{read_scope}围绕其中议题与分歧参与研讨（仅质疑具体事实时按需抽查 {repo_ref} 相关片段，无需通读全仓）。\n"
-            f"{write}\n要求：\n1. {scope}\n"
-            f"2. 优先挑战关键假设与分歧点，续轮写明「1 句当前有效结论 + 本次变化」，避免整份重印（遵循 {multi_agent_ref}）。\n"
-            f"3. {exemption}\n4. {ideas}"
-        )
-
-    requirement = "对照原需求（<若主稿未写，补 1 句原话或出处；已写可删>）"
-    if reply_stage == "codereview":
+        lines.append(f"只研讨，不写码。围绕争议和关键假设讨论，仅在质疑具体事实时抽查 {repo_ref}。")
+    elif reply_stage == "codereview":
         safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
-        focus = (
-            f"{requirement}与 {repo_ref} 实际改动做独立复审。\n"
-            f"先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd}。"
-            "出现 TRUNCATED、Omitted 或 [OUTPUT CAPPED …] 时，调大 --max-bytes、--max-file-lines 或按 Drill-down 补看。"
-            "仅 Mode=GIT、Scan=COMPLETE 且补看完才能称已核对全部变更，没看完的列入未验项。\n"
-            "请一并评估主写方新发现的问题或改动建议：<逐条一句；无则删>\n"
-        )
-        check = (
-            "不扫全仓。汇报焦点作提示，优先主动追查 1 处最可能推翻结论的未改调用点或反例。"
-            "已发现其他可能改变结论的独立风险，在授权内核实。无其他实质疑点即止。"
-        )
+        lines.extend([
+            "对照原需求独立复审实际改动，先查最可能推翻结论的反例。一并评估主写方新发现的问题或改动建议。",
+            f"先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd}",
+            "有截断或遗漏按第三章补看，未核实的范围要明说。",
+        ])
     else:
-        focus = f"{requirement}评估前置门禁涉及的假设或方案中的问题、理由和改动建议，按需核查 {repo_ref} 相关调用点。\n"
-        check = "不扫全仓，不审微观行号细节。能留到实现后验证的写成验收项，不因此标红。"
-
-    return (
-        f"{read_scope}{focus}{write}\n要求：\n1. {scope}\n2. {check}\n"
-        "3. 首行三选一：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行。"
-        "主流程真漏洞，或决定本轮放行的条件在授权内仍无法核实，标 🔴，写清触发条件、对应约定、证据与解除条件。"
-        "缺证时写明它为何决定放行、缺什么、为何拿不到、补到什么算数，不断言已有缺陷，也不凭猜测阻断。"
-        "不影响本轮放行的缺证只列入未验项。只剩低概率边界或备注时标 🟡，考虑修复是否易补一引三。"
-        f"末尾附「本轮未验项」（遵循 {multi_agent_ref}）。\n"
-        f"4. {gate}尚未获批的门禁事项交负责人拍板，不得降为备注。待负责人拍板的事项单列，并在聊天里用大白话告诉负责人。"
-        f"决定本轮放行的标 🔴，否则仅在没有其他阻断时标 🟡。{exemption}\n"
-        f"5. {ideas}"
-    )
+        lines.append(
+            f"对照原需求评估问题、理由和改动建议，按需查 {repo_ref}。能留到实现后验证的写成验收项，不因此标红。"
+        )
+    if reply_stage != "discuss":
+        lines.extend([
+            "首行三选一：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行。",
+            "主流程真漏洞或本轮放行关键条件在授权内仍无法核实，标 🔴 并按第一章写四要素。缺证不断言已有漏洞。",
+            "未获批的门禁只停受影响步骤，待负责人拍板的事项单列并在聊天里说明。末尾附本轮未验项。",
+        ])
+    lines.extend([
+        "【负责人已拍板豁免项】<按实填>。有新想法随稿简记，无新增不凑稿。",
+        f"用 UTF-8 管道传正文或将 --write-stdin 换成 --input-file <草稿路径>。核对首尾，编号以输出为准（预计 {next_seq_after:02d}）。",
+        f"python -X utf8 {handoff_ref} next --dir {_format_cmd_path(root_ref)} --repo {repo_cmd} "
+        f"--task {_format_cmd_path(target_file.parent.name)} --stage {reply_stage} --model <你的模型名> --write-stdin",
+    ])
+    return "\n".join(lines)
 
 
 def _emit_capped(text: str, max_bytes: int) -> None:
@@ -887,15 +892,22 @@ def cmd_latest(args: argparse.Namespace, tool_repo_root: Path) -> int:
         lines.append("[FILES] (none)")
         lines.append("[LATEST-FILE] (none)")
 
+    # Keep [FILES] ... [LATEST-FILE] intact for consumers that parse the list.
+    main_file = next(
+        (f for f in reversed(selected.files) if not re.match(r"^\d+-ideas-", f.name, re.IGNORECASE)), None
+    )
+    lines.append(f"[LATEST-MAIN] {main_file.name if main_file else '(none)'}")
+
     if extra_candidates:
         lines.append("[OTHER-RECENT-TASKS] " + ", ".join(t.name for t in extra_candidates))
 
-    if args.read and latest_file is not None:
+    to_read = main_file if args.read_main else latest_file
+    if (args.read or args.read_main) and to_read is not None:
         try:
-            content = latest_file.path.read_text(encoding="utf-8")
+            content = to_read.path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
-            raise ValueError(f"Latest handoff file is not valid UTF-8 ({latest_file.path}): {exc}") from exc
-        lines.append(f"\n=== CONTENT: {latest_file.name} ===")
+            raise ValueError(f"Latest handoff file is not valid UTF-8 ({to_read.path}): {exc}") from exc
+        lines.append(f"\n=== CONTENT: {to_read.name} ===")
         lines.append(content)
 
     _emit_capped("\n".join(lines) + "\n", args.max_bytes)
@@ -936,6 +948,52 @@ def cmd_read(args: argparse.Namespace, tool_repo_root: Path) -> int:
     )
     _emit_capped(f"{header}\n{content}\n", args.max_bytes)
     return 0
+
+
+def _read_draft(path: Path, repo_root: Path | None, handoff_root: Path) -> str:
+    """Only accept an explicit local draft inside the project or its scratch directory."""
+    if repo_root is None:
+        raise ValueError("--input-file requires --repo.")
+    path = path.absolute()
+    if ".." in path.parts or path.drive.startswith("\\\\") or ":" in path.name:
+        raise ValueError("Unsafe --input-file path.")
+    # %TEMP% can use the short 8.3 name on Windows. Normalize only this known prefix,
+    # never resolve a user-controlled link before checking each draft path component.
+    temp_alias = Path(tempfile.gettempdir())
+    temp = temp_alias.resolve()
+    if path.is_relative_to(temp_alias):
+        path = temp / path.relative_to(temp_alias)
+    scratch = temp / "ai-scratch" / repo_root.name
+    if path.is_relative_to(repo_root):
+        base = repo_root
+    elif path.is_relative_to(scratch):
+        base = temp
+    else:
+        raise ValueError(f"--input-file must be inside {repo_root} or {scratch}.")
+    if path.is_relative_to(handoff_root):
+        raise ValueError("--input-file cannot read the handoff directory.")
+    draft = _validate_rel_inside_root(base, path.relative_to(base), boundary_label="draft")
+    if not draft.is_file() or draft.stat().st_nlink > 1:
+        raise ValueError("--input-file requires a regular file without links.")
+    return draft.read_bytes().decode("utf-8-sig")
+
+
+def _read_payload(args: argparse.Namespace, repo_root: Path | None, handoff_root: Path) -> str | None:
+    if not args.write_stdin and args.input_file is None:
+        return None
+    option = "--write-stdin" if args.write_stdin else "--input-file"
+    try:
+        if args.write_stdin:
+            if hasattr(sys.stdin, "reconfigure"):
+                sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+            text = sys.stdin.read()
+        else:
+            text = _read_draft(Path(args.input_file), repo_root, handoff_root)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{option} requires valid UTF-8.") from exc
+    if not text.replace("\ufeff", "").strip():
+        raise ValueError(f"{option} requires non-empty text.")
+    return text
 
 
 def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
@@ -998,93 +1056,51 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
                 f"No existing handoff task matches repo {repo_root.as_posix()}; pass --task <slug> to create one."
             )
 
-    if res.path.exists():
-        task_dir = _validate_rel_inside_root(
-            res.path,
-            Path(task_name),
-            boundary_label="handoff root",
-            expect_file=False,
-        )
-    else:
-        task_dir = res.path / task_name
-
-    existing_files = _list_numbered_files(task_dir) if task_dir.is_dir() else []
-    next_seq = (existing_files[-1].seq + 1) if existing_files else 1
-    filename = f"{next_seq:02d}-{stage}-{model}.md"
-
-    if task_dir.exists():
-        target_file = _validate_rel_inside_root(
-            task_dir,
-            Path(filename),
-            boundary_label="handoff task",
-            expect_file=True,
-        )
-    else:
-        target_file = task_dir / filename
-
-    if target_file.exists():
-        raise ValueError(f"Refusing to overwrite existing handoff file: {target_file}")
-
-    stdin_bytes: bytes | None = None
-    first_line = last_line = ""
-    if args.write_stdin:
-        # Decode strictly before creating the task or its metadata, regardless of the shell locale.
-        if hasattr(sys.stdin, "reconfigure"):
-            sys.stdin.reconfigure(encoding="utf-8", errors="strict")
-        try:
-            raw_text = sys.stdin.read()
-        except UnicodeDecodeError as exc:
-            raise ValueError("--write-stdin requires valid UTF-8.") from exc
-        body = raw_text.lstrip("\ufeff").strip()
-        if not body:
-            raise ValueError("--write-stdin requires non-empty text. Pipe the draft as UTF-8.")
-        first_line, last_line = body.partition("\n")[0], body.rpartition("\n")[2]
-        stdin_bytes = raw_text.encode("utf-8")
-
+    # Never hold the task lock while waiting for stdin. Invalid drafts consume no number.
+    text = _read_payload(args, repo_root, res.path)
+    payload = text.encode("utf-8") if text is not None else None
     created_root = not res.path.exists()
-    created_task = not task_dir.exists()
-    written_status = "DRY-RUN" if args.dry_run else "NO"
-
     if not args.dry_run:
         res.path.mkdir(parents=True, exist_ok=True)
-        # Re-validate after creating root so nothing escaped via symlink/junction.
-        validated_task_dir = _validate_rel_inside_root(
-            res.path,
-            Path(task_name),
-            boundary_label="handoff root",
-            expect_file=False,
+    task_dir = _validate_rel_inside_root(
+        res.path, Path(task_name), boundary_label="handoff root", expect_file=False
+    )
+    created_task = not task_dir.exists()
+    if not args.dry_run:
+        task_dir.mkdir(exist_ok=not args.new_task)
+        task_dir = _validate_rel_inside_root(
+            res.path, Path(task_name), boundary_label="handoff root", expect_file=False
         )
-        validated_task_dir.mkdir(parents=True, exist_ok=True)
-        meta_path = _validate_rel_inside_root(
-            validated_task_dir,
-            Path(TASK_META_FILENAME),
-            boundary_label="handoff task",
-            expect_file=True,
-        )
-        if not meta_path.is_file():
-            meta_payload = {
-                "version": 1,
-                "task": task_name,
-                "repo": repo_root.as_posix() if repo_root is not None else None,
-                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            _atomic_write_bytes(
-                meta_path,
-                (json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-            )
-        final_target = _validate_rel_inside_root(
-            validated_task_dir,
-            Path(filename),
-            boundary_label="handoff task",
-            expect_file=True,
-        )
-        if stdin_bytes is not None:
-            _create_file_exclusive(final_target, stdin_bytes)
-            written_status = "YES"
-        task_dir = validated_task_dir
-        target_file = final_target
 
-    prev_file_name = existing_files[-1].name if existing_files else None
+    written_status = "DRY-RUN" if args.dry_run else "NO"
+    with contextlib.nullcontext() if args.dry_run else _task_write_lock(task_dir):
+        # The filename includes the model, so O_EXCL alone cannot protect the numeric prefix.
+        existing_files = _list_numbered_files(task_dir, strict=True) if task_dir.is_dir() else []
+        next_seq = existing_files[-1].seq + 1 if existing_files else 1
+        target_file = _validate_rel_inside_root(
+            task_dir, Path(f"{next_seq:02d}-{stage}-{model}.md"), boundary_label="handoff task"
+        )
+        if target_file.exists():
+            raise ValueError(f"Refusing to overwrite existing handoff file: {target_file}")
+
+        if not args.dry_run:
+            meta_path = _validate_rel_inside_root(
+                task_dir, Path(TASK_META_FILENAME), boundary_label="handoff task"
+            )
+            if not meta_path.is_file():
+                meta_payload = {
+                    "version": 1,
+                    "task": task_name,
+                    "repo": repo_root.as_posix() if repo_root is not None else None,
+                    "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+                _atomic_write_bytes(
+                    meta_path, (json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                )
+            if payload is not None:
+                _create_file_exclusive(target_file, payload)
+                written_status = "YES"
+
     relay_cmd = _build_relay_cmd(
         tool_repo_root,
         res.path,
@@ -1092,7 +1108,6 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         stage,
         next_seq + 1,
         repo_root=repo_root,
-        prev_file_name=prev_file_name,
     )
     lines = [
         f"[HANDOFF-ROOT] {res.path.as_posix()}",
@@ -1103,15 +1118,18 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         f"[NEXT-FILE] {target_file.as_posix()}",
         f"[CREATED-ROOT={'YES' if created_root else 'NO'}] [CREATED-TASK={'YES' if created_task else 'NO'}] [WRITTEN={written_status}]",
     ]
-    if written_status == "YES":
+    if written_status == "YES" and text is not None:
         # Keep long lines from pushing the relay card past the output limit.
-        for tag, line in (("FIRST-LINE", first_line), ("LAST-LINE", last_line)):
+        body = text.replace("\ufeff", "").strip().splitlines()
+        for tag, line in (("FIRST-LINE", body[0]), ("LAST-LINE", body[-1])):
             preview = line[:120] + ("…" if len(line) > 120 else "")
             lines.append(f"[{tag}] {preview}")
+    if stage in ("review", "codereview"):
+        lines.append("[给出稿方] 只在卡内代拟非门禁交办，没交办就保留“无”。在聊天里说明转发的含义。")
     lines.extend(["[RELAY-CMD]", relay_cmd])
-    if stdin_bytes is not None and len(stdin_bytes) > SIZE_WARN_BYTES:
+    if payload is not None and len(payload) > SIZE_WARN_BYTES:
         print(
-            f"[SIZE-WARN] Handoff payload is {len(stdin_bytes)} bytes "
+            f"[SIZE-WARN] Handoff payload is {len(payload)} bytes "
             f"(>{SIZE_WARN_BYTES} B; default read budget is {DEFAULT_MAX_OUTPUT_BYTES} B). "
             "Consider trimming to concise current conclusion + delta.",
             file=sys.stderr,
@@ -1139,7 +1157,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_latest = sub.add_parser("latest", help="Read-only: locate latest handoff task/file (matches --repo when provided)")
     add_common(p_latest)
     p_latest.add_argument("--task", default=None, help="Task folder name or slug suffix")
-    p_latest.add_argument("--read", action="store_true", help="Include latest file content (capped at --max-bytes)")
+    read = p_latest.add_mutually_exclusive_group()
+    read.add_argument("--read", action="store_true", help="Include latest file content (capped at --max-bytes)")
+    read.add_argument("--read-main", action="store_true", help="Include latest non-ideas file in the selected task")
 
     p_read = sub.add_parser("read", help="Read-only: read a specific file inside a handoff task directory")
     add_common(p_read)
@@ -1148,13 +1168,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_next = sub.add_parser("next", help="Allocate next sequential append-only handoff filename (auto-creates root/task dir unless --dry-run)")
     add_common(p_next)
-    p_next.add_argument("--stage", required=True, help="Stage label: impl, codereview, fix, gate, discuss, plan, review, etc.")
+    p_next.add_argument("--stage", required=True, help="Stage label: impl, codereview, fix, gate, discuss, plan, review, ideas, etc.")
     p_next.add_argument("--model", required=True, help="Model slug: gemini, claude, gpt, codex, deepseek, etc.")
     p_next.add_argument("--task", default=None, help="Task slug or existing YYYY-MM-DD-<slug> folder name")
     p_next.add_argument("--new-task", action="store_true", help="Force creating a brand-new task folder")
     p_next.add_argument("--date", dest="stamp", default=None, help="Override YYYY-MM-DD date prefix (for testing)")
     p_next.add_argument("--dry-run", action="store_true", help="Preview path allocation without creating dirs or files")
-    p_next.add_argument("--write-stdin", action="store_true", help="Atomically create the allocated file from non-empty UTF-8 stdin (never overwrites)")
+    source = p_next.add_mutually_exclusive_group()
+    source.add_argument("--write-stdin", action="store_true", help="Write non-empty UTF-8 stdin (never overwrites)")
+    source.add_argument("--input-file", help="Write a UTF-8 draft from --repo or its temporary ai-scratch directory")
 
     return parser
 

@@ -1146,10 +1146,10 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
     SOURCE_REF = "/fixture/fl-ai-universal"
     HANDOFF_DIR = "/fixture/ai-handoff"
     STAMP = "2026-01-01"
-    # Fixed UTF-8 ceilings. With the two timing rules: append 1318/1139,
-    # global 2582/2404, global+handoff 2747/2569 (total/body). Plugins share global limits.
-    BUDGETS = {"full": 2702, "append": 1330, "global": 2600, "global_handoff": 2760}
-    BODY_BUDGETS = {"full": 2400, "append": 1150, "global": 2420, "global_handoff": 2580}
+    # Fixed ceilings leave about one short clarification (64–85 UTF-8 bytes) beyond 9e17eee.
+    # Do not move them with each edit. Plugins share the corresponding global limits.
+    BUDGETS = {"full": 2702, "append": 1400, "global": 2660, "global_handoff": 2820}
+    BODY_BUDGETS = {"full": 2430, "append": 1210, "global": 2480, "global_handoff": 2640}
 
     def _artifacts(self) -> dict[str, str]:
         template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")

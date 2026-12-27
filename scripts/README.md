@@ -48,9 +48,10 @@ python -X utf8 scripts/safe_diff.py --repo /path/to/plain-dir --recent-minutes 3
 
 - **根目录解析**：`--dir` > `FL_AI_HANDOFF_DIR` > `~/.config/fl-ai-universal/handoff.json` > `~/.fl-ai-handoff`，不进项目 Git。
 - **防越界**：不读不列交接根的上层；拒绝盘符或文件系统根、`~` 本身、工具仓、目标仓内部或其父目录；拦截链接、junction 与 `..` 穿越。
-- **读写分离**：`status` / `latest` / `read` 只读、不建目录；`next` 校验后才建目录，`O_EXCL` 独占写入、编号递增不覆盖；读输出封顶 12 KB，写入超 8 KB 提示 `[SIZE-WARN]`，并输出 `[RELAY-CMD]` 接力口令。
-- **传入正文**：`next --write-stdin` 在建目录前拒绝空白稿和非法 UTF-8 字节。写入后核对 `[FIRST-LINE]` 与 `[LAST-LINE]`，分别显示首个和末个非空行的前 120 个字符。`[WRITTEN=YES]` 只表示已写入，传入前就变成问号的中文仍可能是合法 UTF-8。
-- **想法稿**：`next --stage ideas` 新建的想法稿独占一个稿件名，输出选读提示。接力卡上的下一编号只作预估，按卡中的 `next` 命令落盘，以实际输出为准。已知主稿时用 `read --repo . --task <完整任务名> --file <主稿名>` 读取。`latest --read` 只按编号取最新稿，不判断其是否为复审结论。接力方式见 [联调规范](../multi-agent.md)。
+- **并发写入**：`next` 先验正文，再锁定任务目录内的 `.handoff.lock`，重新取号并用 `O_EXCL` 新建稿件。同一任务的写入方都需使用新版脚本。锁随进程退出释放，勿删除锁文件。预估编号不占号，以写入输出为准。`status`、`latest`、`read` 和 `--dry-run` 不建目录或锁文件。
+- **传入正文**：`--write-stdin` 和 `--input-file` 二选一，拒绝空白稿和非法 UTF-8。文件方式要求 `--repo`，只读该仓或系统临时目录 `ai-scratch/<仓库目录名>/` 下明确指定的普通文件，拒绝链接和交接目录。去除文件开头的 UTF-8 BOM，保留换行，不改源稿。
+- **核对结果**：`[FIRST-LINE]` 和 `[LAST-LINE]` 各显示首末非空行的前 120 个字符。`[WRITTEN=YES]` 只表示已写入，无法识别上游已转成问号的中文。读输出默认封顶 12 KB，写入超 8 KB 提示 `[SIZE-WARN]`。只转发填好的 `[RELAY-CMD]` 正文，见[联调规范](../multi-agent.md)。
+- **最新稿与主稿**：`next --stage ideas` 与主稿共用编号。`latest --read` 仍读编号最大的稿件。`[LATEST-MAIN]` 指出同一任务中最近的非想法稿，`latest --read-main` 读它。只有想法稿时显示 `(none)`，不回退到其他任务。非想法稿不一定是放行结论。
 - **多仓隔离**：`.handoff-meta.json` 记录所属仓，`latest --repo .` 只命中当前仓，否则报 `[REPO-MATCH=NONE]`。
 - **定位范围**：传完整 `--task YYYY-MM-DD-<slug>` 直接打开该目录，不扫同级；`status` 与不带 `--task` 的 `latest` / `next` 会扫描交接根。
 
@@ -59,11 +60,11 @@ python -X utf8 scripts/handoff.py status --repo .
 python -X utf8 scripts/handoff.py latest --repo . --read
 ```
 
-Windows PowerShell 5.1 的默认管道会丢失中文。直接传正文也要先在当前进程设好输出编码。从 UTF-8 草稿读入时，读取和管道两端都要指定 UTF-8。
+Windows PowerShell 5.1 已有 UTF-8 草稿时，直接传文件路径可绕开默认 ASCII 管道。下面以系统临时目录中已备好的草稿为例，执行时替换任务名和模型名。直接传正文时先在当前进程设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`。
 
 ```powershell
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Get-Content -LiteralPath draft.md -Encoding UTF8 | python -X utf8 scripts/handoff.py next --repo . --task my-task --stage impl --model gemini --write-stdin
+$draft = Join-Path $env:TEMP "ai-scratch\$(Split-Path -Leaf (Get-Location).Path)\draft.md"
+python -X utf8 scripts/handoff.py next --repo . --task 2026-12-27-my-task --stage impl --model gemini --input-file $draft
 ```
 
 ## 四、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
