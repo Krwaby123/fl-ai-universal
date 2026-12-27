@@ -45,7 +45,7 @@ IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 IO_REPARSE_TAG_SYMLINK = 0xA000000C
 
 if sys.platform.startswith("win"):
-    for _stream_name in ("stdin", "stdout", "stderr"):
+    for _stream_name in ("stdout", "stderr"):
         _stream = getattr(sys, _stream_name, None)
         if _stream is not None and hasattr(_stream, "reconfigure"):
             try:
@@ -694,53 +694,89 @@ def _build_relay_cmd(
     prev_file_name: str | None = None,
 ) -> str:
     del prev_file_name  # Retained for signature compatibility; do not nudge full reread of prior docs.
-    multi_agent_ref = _format_cmd_path((tool_repo_root / "multi-agent.md").as_posix())
-    safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
-    read_scope = f"请完整读取 {target_file.as_posix()}，历史稿按缺口补读。"
+    if stage == "ideas":
+        return (
+            f"{target_file.as_posix()} 是想法稿，按需选读，不构成阻断、放行或新任务。"
+            "接力沿用指定主稿的 [RELAY-CMD] 和原权限。"
+        )
+
     root_ref = handoff_root.as_posix()
     repo_ref = repo_root.as_posix() if repo_root is not None else "<目标仓库路径>"
-    repo_cmd_ref = _format_cmd_path(repo_root.as_posix()) if repo_root is not None else "<目标仓库路径>"
+    multi_agent_ref = _format_cmd_path((tool_repo_root / "multi-agent.md").as_posix())
+    read_scope = f"请完整读取 {target_file.as_posix()}，历史稿按缺口补读。"
+    boundary = f"严禁读取/列举 {root_ref} 上层目录及无关目录"
+    gate = (
+        "可能触及未授权资源或造成不可逆影响，或假设错了要别人同改（如对外接口、默认输出）或会推翻主实现，均属开工门禁。"
+        "尚未获批时只停受影响的步骤，确认边界或隔离。已获批准不再追问，其他模型不能替负责人授权。"
+    )
+    encoding_note = "用 UTF-8 管道传入正文（Windows PowerShell 5.1 默认会丢中文），写后核对 [FIRST-LINE] 和 [LAST-LINE]。"
+    ideas = "有新想法随本轮获准稿件简记来源、理由和待验证点，无新增不凑稿，不另开任务。"
+    exemption = "尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
 
     if stage in ("impl", "fix"):
-        next_name = f"{next_seq_after:02d}-codereview-<你的模型名>.md"
-        next_full = (target_file.parent / next_name).as_posix()
+        reply_stage, draft, role = "codereview", "复审稿", "只审不写码"
+    elif stage in ("plan", "s3", "gate"):
+        reply_stage, draft, role = "review", "复审稿", "只审核，不写码"
+    elif stage == "discuss":
+        reply_stage, draft, role = "discuss", "研讨稿", "只研讨，不写码"
+    else:
         return (
-            f"{read_scope}对照原需求（<若汇报顶部未写，补 1 句原话或出处；已写可删>）与 {repo_ref} 实际改动"
-            f"（先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd_ref}）做独立复审，"
-            f"把复审意见新建写入 {next_full}。\n\n"
-            "要求：\n"
-            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审不写码。\n"
-            "2. 不扫全仓：汇报焦点作提示，独立核查最可能漏掉的结果并主动追查 1 处最可能推翻结论的未改调用点/反例，查清即止；"
-            f"首行三态表态（✅ / 🟡 / 🔴），🔴 须写清触发条件、违背约定、证据与解除条件且非低概率/易补一引三边角，末尾附一行「本轮未验项」（遵循 {multi_agent_ref}）。\n"
-            "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
+            f"{read_scope}按 {multi_agent_ref} 只处理未解除的 🔴 阻断项、待决分歧和负责人本轮交办的事项。"
+            "负责人本轮交办：<同意开工的方案或采纳的建议，由出稿方按结论代拟，在聊天里说明转发的含义；无则删>。"
+            "负责人转发即同意代拟的交办内容。门禁事项不代拟，转发不算批准，须等负责人明说。待负责人拍板的事项，拿到决定后再动。"
+            f"按需核查 {repo_ref} 相关片段。"
+            f"不改前序交接文件，{boundary}。{gate}"
+            "开工前发现影响做法的问题或更好方案，先用 plan 稿列问题、理由和改动建议，结束本轮，由负责人交另一模型评估。不影响做法的小问题不停工。"
+            "开工后先做完能做的，不中途弹窗提问。问题、建议和待拍板事项在给负责人的聊天汇报里用大白话说明理由。"
+            f"新发现或建议同时写进下一棒短卡，待拍板事项在稿中单列。{encoding_note}"
+            f"续轮只写「1 句当前有效结论 + 本次变化」。{ideas}"
         )
-    if stage == "discuss":
-        next_name = f"{next_seq_after:02d}-discuss-<你的模型名>.md"
-        next_full = (target_file.parent / next_name).as_posix()
+
+    # Another author may write first. Only 'next' chooses the actual filename.
+    handoff_ref = _format_cmd_path((tool_repo_root / "scripts" / "handoff.py").as_posix())
+    repo_cmd = _format_cmd_path(repo_ref)
+    write = (
+        f"{draft}用下列命令新建，编号以输出为准（预计 {next_seq_after:02d}）。{encoding_note}\n"
+        f"python -X utf8 {handoff_ref} next --dir {_format_cmd_path(root_ref)} --repo {repo_cmd} "
+        f"--task {_format_cmd_path(target_file.parent.name)} --stage {reply_stage} --model <你的模型名> --write-stdin\n"
+    )
+    scope = f"严格只读目标仓库，不改代码与仓库文档，不修改前序交接文件，{boundary}，仅新建本轮{draft}；{role}。"
+    if reply_stage == "discuss":
         return (
-            f"{read_scope}围绕其中议题与分歧参与研讨（仅质疑具体事实时按需抽查 {repo_ref} 相关片段，无需通读全仓），"
-            f"把独立意见新建写入 {next_full}。\n\n"
-            "要求：\n"
-            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只研讨，不写码。\n"
+            f"{read_scope}围绕其中议题与分歧参与研讨（仅质疑具体事实时按需抽查 {repo_ref} 相关片段，无需通读全仓）。\n"
+            f"{write}\n要求：\n1. {scope}\n"
             f"2. 优先挑战关键假设与分歧点，续轮写明「1 句当前有效结论 + 本次变化」，避免整份重印（遵循 {multi_agent_ref}）。\n"
-            "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
+            f"3. {exemption}\n4. {ideas}"
         )
-    if stage in ("plan", "s3", "gate"):
-        next_name = f"{next_seq_after:02d}-review-<你的模型名>.md"
-        next_full = (target_file.parent / next_name).as_posix()
-        return (
-            f"{read_scope}仅围绕其中触发前置门禁的假设/焦点按需核查 {repo_ref} 相关调用点（不扫全仓、不审微观行号细节），"
-            f"把复核意见新建写入 {next_full}。\n\n"
-            "要求：\n"
-            f"1. 严格只读目标仓库，不改代码与仓库文档，也不修改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录，仅新建 {next_name}；只审核，不写码。\n"
-            "2. 首行三态表态（✅ / 🟡 / 🔴），🔴 须写清触发条件、违背约定、证据与解除条件；"
-            f"低概率/易补一引三或微观细节降级为不阻断备注，末尾附一行「本轮未验项」（遵循 {multi_agent_ref}）。\n"
-            "3. 请尊重文档顶部【负责人已拍板豁免项】（<填 1 句摘要；无则填“无”>）。"
+
+    requirement = "对照原需求（<若主稿未写，补 1 句原话或出处；已写可删>）"
+    if reply_stage == "codereview":
+        safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
+        focus = (
+            f"{requirement}与 {repo_ref} 实际改动做独立复审。\n"
+            f"先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd}。"
+            "出现 TRUNCATED、Omitted 或 [OUTPUT CAPPED …] 时，调大 --max-bytes、--max-file-lines 或按 Drill-down 补看。"
+            "仅 Mode=GIT、Scan=COMPLETE 且补看完才能称已核对全部变更，没看完的列入未验项。\n"
+            "请一并评估主写方新发现的问题或改动建议：<逐条一句；无则删>\n"
         )
+        check = (
+            "不扫全仓。汇报焦点作提示，优先主动追查 1 处最可能推翻结论的未改调用点或反例。"
+            "已发现其他可能改变结论的独立风险，在授权内核实。无其他实质疑点即止。"
+        )
+    else:
+        focus = f"{requirement}评估前置门禁涉及的假设或方案中的问题、理由和改动建议，按需核查 {repo_ref} 相关调用点。\n"
+        check = "不扫全仓，不审微观行号细节。能留到实现后验证的写成验收项，不因此标红。"
+
     return (
-        f"{read_scope}按 {multi_agent_ref} 仅围绕其中未解除的 🔴 阻断项或待决分歧，"
-        f"按需核查 {repo_ref} 相关片段后处理；续轮写明「1 句当前有效结论 + 本次变化」"
-        f"（不改前序交接文件，严禁读取/列举 {root_ref} 上层目录）。"
+        f"{read_scope}{focus}{write}\n要求：\n1. {scope}\n2. {check}\n"
+        "3. 首行三选一：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行。"
+        "主流程真漏洞，或决定本轮放行的条件在授权内仍无法核实，标 🔴，写清触发条件、对应约定、证据与解除条件。"
+        "缺证时写明它为何决定放行、缺什么、为何拿不到、补到什么算数，不断言已有缺陷，也不凭猜测阻断。"
+        "不影响本轮放行的缺证只列入未验项。只剩低概率边界或备注时标 🟡，考虑修复是否易补一引三。"
+        f"末尾附「本轮未验项」（遵循 {multi_agent_ref}）。\n"
+        f"4. {gate}尚未获批的门禁事项交负责人拍板，不得降为备注。待负责人拍板的事项单列，并在聊天里用大白话告诉负责人。"
+        f"决定本轮放行的标 🔴，否则仅在没有其他阻断时标 🟡。{exemption}\n"
+        f"5. {ideas}"
     )
 
 
@@ -990,8 +1026,19 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         raise ValueError(f"Refusing to overwrite existing handoff file: {target_file}")
 
     stdin_bytes: bytes | None = None
+    first_line = last_line = ""
     if args.write_stdin:
-        raw_text = sys.stdin.read()
+        # Decode strictly before creating the task or its metadata, regardless of the shell locale.
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+        try:
+            raw_text = sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise ValueError("--write-stdin requires valid UTF-8.") from exc
+        body = raw_text.lstrip("\ufeff").strip()
+        if not body:
+            raise ValueError("--write-stdin requires non-empty text. Pipe the draft as UTF-8.")
+        first_line, last_line = body.partition("\n")[0], body.rpartition("\n")[2]
         stdin_bytes = raw_text.encode("utf-8")
 
     created_root = not res.path.exists()
@@ -1055,9 +1102,13 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         f"[NEXT-SEQ] {next_seq:02d}",
         f"[NEXT-FILE] {target_file.as_posix()}",
         f"[CREATED-ROOT={'YES' if created_root else 'NO'}] [CREATED-TASK={'YES' if created_task else 'NO'}] [WRITTEN={written_status}]",
-        "[RELAY-CMD]",
-        relay_cmd,
     ]
+    if written_status == "YES":
+        # Keep long lines from pushing the relay card past the output limit.
+        for tag, line in (("FIRST-LINE", first_line), ("LAST-LINE", last_line)):
+            preview = line[:120] + ("…" if len(line) > 120 else "")
+            lines.append(f"[{tag}] {preview}")
+    lines.extend(["[RELAY-CMD]", relay_cmd])
     if stdin_bytes is not None and len(stdin_bytes) > SIZE_WARN_BYTES:
         print(
             f"[SIZE-WARN] Handoff payload is {len(stdin_bytes)} bytes "
@@ -1103,7 +1154,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_next.add_argument("--new-task", action="store_true", help="Force creating a brand-new task folder")
     p_next.add_argument("--date", dest="stamp", default=None, help="Override YYYY-MM-DD date prefix (for testing)")
     p_next.add_argument("--dry-run", action="store_true", help="Preview path allocation without creating dirs or files")
-    p_next.add_argument("--write-stdin", action="store_true", help="Atomically create the allocated file from UTF-8 stdin (never overwrites)")
+    p_next.add_argument("--write-stdin", action="store_true", help="Atomically create the allocated file from non-empty UTF-8 stdin (never overwrites)")
 
     return parser
 

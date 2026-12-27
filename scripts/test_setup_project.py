@@ -329,11 +329,12 @@ class SetupProjectTest(unittest.TestCase):
 
     def test_paths_with_spaces_quoted_and_no_git_cli_hint(self) -> None:
         spaced = "D:/My Tools/fl-ai-universal"
-        block = sp.build_append_agents_block(spaced, "2026-12-10")
+        template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        block = sp.build_append_agents_block(spaced, "2026-12-10", template_text=template)
         self.assertIn(f'"{spaced}/scripts/safe_diff.py"', block)
         self.assertIn(f'"{spaced}/multi-agent.md"', block)
 
-        full = sp.build_full_agents_content((REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8"), spaced, "2026-12-10")
+        full = sp.build_full_agents_content(template, spaced, "2026-12-10")
         self.assertIn(f'"{spaced}/scripts/safe_diff.py"', full)
         self.assertIn(f'"{spaced}/multi-agent.md"', full)
 
@@ -1145,17 +1146,21 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
     SOURCE_REF = "/fixture/fl-ai-universal"
     HANDOFF_DIR = "/fixture/ai-handoff"
     STAMP = "2026-01-01"
-    # Measurements with fingerprinted start/end headers: full 2047 / append 748 / global 1915 / global+handoff 2086 B (x1.1, ceil).
-    BUDGETS = {"full": 2252, "append": 823, "global": 2107, "global_handoff": 2295}
-    # Rule prose excluding HTML comment marker lines must stay strictly within the original slim budgets.
-    BODY_BUDGETS = {"full": 1950, "append": 630, "global": 1900, "global_handoff": 2080}
+    # Fixed UTF-8 ceilings. With the two timing rules: append 1318/1139,
+    # global 2582/2404, global+handoff 2747/2569 (total/body). Plugins share global limits.
+    BUDGETS = {"full": 2702, "append": 1330, "global": 2600, "global_handoff": 2760}
+    BODY_BUDGETS = {"full": 2400, "append": 1150, "global": 2420, "global_handoff": 2580}
 
     def _artifacts(self) -> dict[str, str]:
         template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
         return {
             "full": sp.build_full_agents_content(template, self.SOURCE_REF, self.STAMP),
-            "append": sp.build_append_agents_block(self.SOURCE_REF, self.STAMP),
+            "append": sp.build_append_agents_block(self.SOURCE_REF, self.STAMP, template_text=template),
             "global": sp.build_global_managed_block(template, self.SOURCE_REF, self.STAMP),
+            "plugin": sp.build_global_plugin_agents_content(template, self.SOURCE_REF, self.STAMP),
+            "plugin_handoff": sp.build_global_plugin_agents_content(
+                template, self.SOURCE_REF, self.STAMP, handoff_dir=self.HANDOFF_DIR
+            ),
             "global_handoff": sp.build_global_managed_block(
                 template, self.SOURCE_REF, self.STAMP, handoff_dir=self.HANDOFF_DIR
             ),
@@ -1164,31 +1169,66 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
     def _numbered(self, text: str) -> list[str]:
         return [line.split(".", 1)[0] for line in text.splitlines() if line[:1].isdigit() and line[1:3] == ". "]
 
-    def test_generated_rules_stay_within_budget_and_keep_key_content(self) -> None:
+    def test_generated_rules_stay_within_budget(self) -> None:
         for name, text in self._artifacts().items():
             with self.subTest(artifact=name):
                 lf_text = text.replace("\r\n", "\n")
                 size = len(lf_text.encode("utf-8"))
-                self.assertLessEqual(size, self.BUDGETS[name], f"{name} grew to {size} bytes")
+                budget = name.replace("plugin", "global")
+                self.assertLessEqual(size, self.BUDGETS[budget], f"{name} grew to {size} bytes")
                 body_only = "\n".join(
                     ln for ln in lf_text.splitlines() if not ln.lstrip().startswith("<!-- fl-ai-universal:")
                 )
                 body_size = len(body_only.encode("utf-8"))
-                self.assertLessEqual(body_size, self.BODY_BUDGETS[name], f"{name} body grew to {body_size} bytes")
+                self.assertLessEqual(body_size, self.BODY_BUDGETS[budget], f"{name} body grew to {body_size} bytes")
+
+    def test_shared_principle_is_complete_and_present_once(self) -> None:
+        template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        title = "**能力与成本权衡**"
+        (principle,) = [p for p in template.split("\n\n") if p.startswith(title)]
+        self.assertTrue(principle.startswith(title + "：先在授权范围内把任务做对，再降低完成整件事的成本"))
+        for phrase in (
+            "证据不够就继续读和验", "发现问题或有更好方案时",
+            "开工前会影响做法的先列出供评估", "开工后先做完能做的，再随汇报说明理由",
+            "独立判断、执行和验证", "再减少冗余", "实际场景或典型反例", "条件、例外或证据",
+        ):
+            self.assertIn(phrase, principle)
+        for name, text in self._artifacts().items():
+            with self.subTest(artifact=name):
+                self.assertEqual(1, text.count(title))
+                self.assertIn(principle, text)
+
+    def test_append_rejects_missing_or_duplicate_principle(self) -> None:
+        template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        for broken in (template.replace(sp.PRINCIPLE_PREFIX, ""), sp.PRINCIPLE_PREFIX + " extra\n\n" + template):
+            with self.assertRaisesRegex(ValueError, "能力与成本权衡"):
+                sp.build_append_agents_block(self.SOURCE_REF, self.STAMP, template_text=broken)
+
+    def test_generated_rules_keep_key_content(self) -> None:
+        for name, text in self._artifacts().items():
+            with self.subTest(artifact=name):
                 self.assertIn(f"{self.SOURCE_REF}/scripts/safe_diff.py", text)
                 self.assertIn(f"{self.SOURCE_REF}/multi-agent.md", text)
                 if name == "append":
                     self.assertEqual(["1", "2"], self._numbered(text))
                     continue
                 self.assertEqual(["1", "2", "3", "4", "5", "6"], self._numbered(text))
-                for keyword in ("Git 边界", "git add .", "ai-scratch", "git status --short", "--stat"):
-                    self.assertIn(keyword, text)
-                if name.startswith("global"):
+                self.assertIn("**Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`", text)
+                self.assertIn("只改当前目标范围", text)
+                self.assertIn("只删本会话自建的临时项", text)
+                self.assertIn("严禁整根或通配删除 `ai-scratch` 与系统临时目录", text)
+                self.assertIn("git status --short", text)
+                self.assertIn("--stat", text)
+                self.assertIn("未真实执行构建、校验或测试不得宣称", text)
+                self.assertIn("结论须附具体命令与真实输出", text)
+                self.assertIn("已获批准不再追问", text)
+                self.assertIn("不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认", text)
+                if name.startswith(("global", "plugin")):
                     self.assertIn("项目规则优先", text)
                     self.assertNotIn("本项目构建与测试命令", text)
                 else:
                     self.assertIn("本项目构建与测试命令", text)
-                if name == "global_handoff":
+                if name.endswith("_handoff"):
                     self.assertIn(self.HANDOFF_DIR, text)
                 else:
                     self.assertNotIn(self.HANDOFF_DIR, text)
@@ -1206,6 +1246,45 @@ class LosslessUpdateTest(unittest.TestCase):
             tmpl = tmpl.replace("已获批准不再追问；", f"已获批准不再追问（{rule4_extra}）；")
         (src / "templates" / "AGENTS.md").write_text(tmpl, encoding="utf-8")
         return src
+
+    def test_appended_project_tracks_principle_from_selected_template(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            src = self._make_fake_source(base)
+            home, project = base / "home", base / "project"
+            home.mkdir()
+            project.mkdir()
+            agents = project / "AGENTS.md"
+            outer = b"\xef\xbb\xbf# Project\r\n\r\n"
+            agents.write_bytes(outer)
+            template = src / sp.TEMPLATE_REL_PATH
+            text = template.read_text(encoding="utf-8")
+            template.write_text(text.replace(sp.PRINCIPLE_PREFIX, sp.PRINCIPLE_PREFIX + "V1"), encoding="utf-8")
+            sp.setup_project(src, project, portable=True, home_dir=home)
+            before = agents.read_bytes()
+            self.assertIn((sp.PRINCIPLE_PREFIX + "V1").encode(), before)
+
+            template.write_text(text.replace(sp.PRINCIPLE_PREFIX, sp.PRINCIPLE_PREFIX + "V2"), encoding="utf-8")
+            preview = sp.update_managed(src, home, include_global=False, target_root=project, dry_run=True)
+            self.assertEqual("CLEAN", preview.status)
+            self.assertEqual(before, agents.read_bytes())
+            applied = sp.update_managed(src, home, include_global=False, target_root=project, expect_plan=preview.plan_digest)
+            self.assertEqual("CLEAN", applied.status)
+            updated = agents.read_bytes()
+            self.assertTrue(updated.startswith(outer))
+            self.assertIn(b"mode: portable", updated)
+            self.assertEqual(1, updated.count(sp.PRINCIPLE_PREFIX.encode()))
+            self.assertIn((sp.PRINCIPLE_PREFIX + "V2").encode(), updated)
+            self.assertNotIn(b"V1", updated)
+            rerun = sp.update_managed(src, home, include_global=False, target_root=project)
+            self.assertEqual("UP-TO-DATE", rerun.status)
+            self.assertEqual(updated, agents.read_bytes())
+
+            custom = updated.replace(b"V2", b"mine")
+            agents.write_bytes(custom)
+            skipped = sp.update_managed(src, home, include_global=False, target_root=project)
+            self.assertEqual("NEEDS-CONFIRM", skipped.status)
+            self.assertEqual(custom, agents.read_bytes())
 
     def test_blocker1_mixed_path_legacy_block_and_portable_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

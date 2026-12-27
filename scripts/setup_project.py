@@ -83,6 +83,7 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEADER_KEY_RE = re.compile(r"^[a-z0-9_]+$")
 KNOWN_MANAGED_SCOPES = frozenset({"global", "project", "project-full", "skill"})
 VALID_MODES = frozenset({"local", "portable"})
+PRINCIPLE_PREFIX = "**能力与成本权衡**"
 RULE6_PREFIX = "6. **本项目构建与测试命令**"
 TEMPLATE_REL_PATH = Path("templates") / "AGENTS.md"
 LOCK_REL_DIR = Path(".config") / REPO_NAME / "locks"
@@ -470,12 +471,20 @@ def build_full_agents_content(template_text: str, source_ref: str, stamp: str) -
     )
 
 
-def build_append_agents_block(source_ref: str, stamp: str) -> str:
+def build_append_agents_block(source_ref: str, stamp: str, *, template_text: str) -> str:
+    # Use the caller's template snapshot, including for portable installs and updates.
+    managed, _ = _split_template_at_rule6(template_text)
+    intro, _, _ = managed.partition("\n1. ")
+    paragraphs = [p.strip() for p in intro.split("\n\n") if p.startswith(PRINCIPLE_PREFIX)]
+    if len(paragraphs) != 1 or managed.count(PRINCIPLE_PREFIX) != 1 or paragraphs[0] == PRINCIPLE_PREFIX:
+        raise ValueError(f"Expected one '{PRINCIPLE_PREFIX}' paragraph before rule 1")
+    principle = paragraphs[0]
     safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
     multi_agent_ref = _format_cmd_path(f"{source_ref}/multi-agent.md")
     body_lf = (
         "---\n\n"
         f"## {REPO_NAME} 接入补充（{stamp} · 来自 {REPO_NAME}）\n\n"
+        f"{principle}\n\n"
         f"1. **省上下文看改动**：查看当前工作区改动或跨模型复审统一执行 "
         f"`python -X utf8 {safe_diff_ref} --repo .`"
         "（严格只读不碰暂存区、12 KB 字节硬封顶；非 Git 目录自动降级为只读最近修改清单，坏仓报错不误判 Clean）。\n"
@@ -1845,7 +1854,7 @@ def _evaluate_project_agents_update(
             s_ref = f"<{REPO_NAME}>" if mode == "portable" else current_repo_posix
             if scope == "project-full":
                 return build_project_full_managed_block(template_text, s_ref, dt)
-            return build_append_agents_block(s_ref, dt)
+            return build_append_agents_block(s_ref, dt, template_text=template_text)
 
         return _refresh_verified_managed_spans(
             existing,
@@ -2584,7 +2593,7 @@ def format_global_hints(
         else:
             hints.append(
                 "[GLOBAL-DETECT=NONE] 未在本机检测到支持自动全局配置的目录（Antigravity / Codex / Claude Code / Gemini CLI）。"
-                "请用大白话告知用户：当前工具建议直接走「仅当前项目按需接入」（--target），或手工将极简 6 条规则粘贴到当前 AI 工具的全局规则设置中。"
+                "请用大白话告知用户：当前工具建议直接走「仅当前项目按需接入」（--target），或手工将模板中的「能力与成本权衡」和通用规则粘贴到当前 AI 工具的全局规则设置中。"
             )
         return hints
 
@@ -3368,7 +3377,7 @@ def setup_project(
                     _atomic_write_bytes(agents_dst, updated_text.encode("utf-8"))
                 actions.append(Action("UPDATE", str(agents_dst), detail))
             elif code == "UNMANAGED":
-                block = build_append_agents_block(source_ref, date_str)
+                block = build_append_agents_block(source_ref, date_str, template_text=template_text)
                 if existing == "" or existing.endswith("\n\n") or existing.endswith("\r\n\r\n"):
                     sep = ""
                 elif existing.endswith("\r\n"):

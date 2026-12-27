@@ -67,7 +67,7 @@ python -X utf8 "<本仓路径>/scripts/setup_project.py" --remove-global --dry-r
 
 1. **生效范围二选一，仅首次安装或补装时问**
    - **本机全局**：仅当预览输出 `[GLOBAL-DETECT=OK]` 且有可执行的安装或更新动作时提供。出现 `[GLOBAL-WARN]` 或某工具因冲突 `[SKIP]` 时如实说明，不把跳过项报成已生效。只配置本机已装的 Antigravity / Codex / Claude Code / Gemini CLI，不为未装工具建目录；全局规则文件出现 `APPEND` 时，提醒用户删掉原有手写内容里与托管块重复的部分。说明随时可用 `--remove-global` 一键卸载，但它不处理手工注册的 Hook。
-   - **仅当前项目**：只接入或更新项目根目录 `AGENTS.md`。无 `AGENTS.md` 时复制完整模板（1～5 条在托管块内，第 6 条构建命令在块外）；已有时无托管块就末尾追加，有托管块或合规旧 `full` 前缀时仅原地刷新官方部分、不覆盖用户自改与第 6 条；仅加 `--force` 会整份重置并覆盖自定义构建命令，须先说明并获同意。团队仓不想提交本地规则时可加 `--exclude-local-git`，只写本机 `info/exclude`，不动 `.gitignore`。
+   - **仅当前项目**：只接入或更新项目根目录 `AGENTS.md`。无 `AGENTS.md` 时复制完整模板（能力与成本权衡原则和第 1～5 条在托管块内，第 6 条构建命令在块外）；已有时无托管块就末尾追加同一原则和两条工具使用说明，有托管块或合规旧 `full` 前缀时仅原地刷新官方部分、不覆盖用户自改与第 6 条；仅加 `--force` 会整份重置并覆盖自定义构建命令，须先说明并获同意。团队仓不想提交本地规则时可加 `--exclude-local-git`，只写本机 `info/exclude`，不动 `.gitignore`。
    - **两者不必都装**：项目预览出现 `[GLOBAL-OVERLAP]` 说明本机已有全局规则，再装项目级会让同一工具重复加载。个人项目建议只保留全局；多人协作仓需要项目内规则给别人看时才装项目级。
 2. **可选 · 本机跨模型交接目录，默认不配，首次配置必问**
    - 首次配置且预览输出 `[HANDOFF=UNCONFIGURED]` 时，用 1 句话问是否开启：默认建议 `~/.fl-ai-handoff`，即 `--handoff-dir default`；也可自定义本机目录如 `D:/ai-handoff`，不存在时确认后自动创建。路径只存本机 `~/.config/fl-ai-universal/handoff.json`，不进项目 Git。

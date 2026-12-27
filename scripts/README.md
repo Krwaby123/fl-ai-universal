@@ -4,11 +4,11 @@
 
 ## 一、`setup_project.py` — 项目级接入、全局装卸与无损一键更新
 
-- **托管区指纹与零丢失校验**：新写入的全部托管块（全局规则、Antigravity 插件 `rules/AGENTS.md`、项目追加块、项目完整版第 1～5 条，以及未来 `SKILL.md`）均在严格 `start` 头内嵌 `scope`、`mode` 与 128-bit 截断 `sha256`（绑定 `scope|mode` 与 LF 规范化正文；未来 `SKILL.md` 另带 `fm_sha256` 独立校验 YAML Frontmatter）。历史无指纹块与旧版 `fl-ai-universal:full` 文件均走单一参数元组正向重放比对；任一字符、头备注、模式或路径混搭不匹配一律 `SKIP [USER-MODIFIED]`，保留原文件与 BOM/CRLF 字节。
+- **托管区指纹与零丢失校验**：新写入的全部托管块（全局规则、Antigravity 插件 `rules/AGENTS.md`、项目追加块、项目完整版的「能力与成本权衡」和第 1～5 条，以及未来 `SKILL.md`）均在严格 `start` 头内嵌 `scope`、`mode` 与 128-bit 截断 `sha256`（绑定 `scope|mode` 与 LF 规范化正文；未来 `SKILL.md` 另带 `fm_sha256` 独立校验 YAML Frontmatter）。历史无指纹块与旧版 `fl-ai-universal:full` 文件均走单一参数元组正向重放比对；任一字符、头备注、模式或路径混搭不匹配一律 `SKIP [USER-MODIFIED]`，保留原文件与 BOM/CRLF 字节。
 - **无损一键更新（`--update`）**：与首次安装彻底分离，**只刷新仍处于托管且校验通过的区域**，绝不新建缺件、绝不向已删光我方块的文件回填、严禁组合 `--force` 或 `--portable`（自动保真原 `local`/`portable` 模式）。可单跑全局，或附加 `--target <项目>` 合并全局与当前项目一次更新（仅更新当前项目传 `--global-tools none`）。
 - **整批排他锁与快照门禁（`--expect-plan` / `--confirm-delete`）**：`--update --dry-run` 零落盘并输出覆盖全批候选目标完整原始字节的 `[PLAN-DIGEST]` 与 `[UPDATE-STATUS=UP-TO-DATE|CLEAN|NEEDS-CONFIRM]`。落盘执行按序拿齐 `~/.config/fl-ai-universal/locks/` 下全部目标排他锁，锁内重读并复核整批计划通过后才执行首笔写删；任一目标变动即报 `[PLAN-STALE]` 整批零写入退出。**操作前提**：从锁内最终复核至整批写删结束期间，其他外部写入者（如外部编辑器手动保存或不同用户目录实例）不同时修改该批目标。
 - **旧版小助手与删除确认**：`--update` 对未改动的官方已停用 `human-sync-gate/SKILL.md` 及随之变空的上级目录逐项报 `[DELETE-PENDING]` 并纳入 `[PLAN-DIGEST]`，须用户明确同意后同时传 `--confirm-delete --expect-plan <64位指纹>` 才按清单清理（目录集合变化即整批 `[PLAN-STALE]`；已知停用路径上的自改或用户自有 `SKILL.md` 报 `USER-MODIFIED` 触发 `NEEDS-CONFIRM` 停手且永不删除）；`--remove-global` 仅清理全局未改动官方副本。
-- **项目级只追加不覆盖**：无 `AGENTS.md` 时复制 `templates/AGENTS.md`（1～5 条包进 `scope: project-full` 托管块，第 6 条构建命令在块外永不被常规更新覆盖），`--portable` 保留占位符；已有时无托管块就末尾追加，已有合法旧 `full` 标记且前 5 条精确命中历史官方前缀时原地包裹前 5 条并原字节保留第 6 条及以后，有歧义即跳过；仅 `--target --force` 才整份重置模板。
+- **项目级只追加不覆盖**：无 `AGENTS.md` 时复制 `templates/AGENTS.md`（「能力与成本权衡」和第 1～5 条包进 `scope: project-full` 托管块，第 6 条构建命令在块外永不被常规更新覆盖），`--portable` 保留占位符；已有文件无托管块时，末尾追加同一原则与两条工具使用说明，已有合法旧 `full` 标记且前 5 条精确命中历史官方前缀时原地包裹前 5 条并原字节保留第 6 条及以后，有歧义即跳过；仅 `--target --force` 才整份重置模板。
 - **全局重叠提示**：本机已装托管全局规则时，项目级预览与执行都会输出 `[GLOBAL-OVERLAP]`，提醒同一工具会重复加载规则；只提示，不改变写入行为。
 - **防误用**：拒绝把本仓作为 `--target`；`--dry-run` 零落盘（不建锁目录）；拒绝经链接或 junction 越界；不擅自 `git init`；已删参数与缩写直接报错、零写入。
 - **全局装卸**：`--global` 只写本机已装客户端：Antigravity 独立插件、Codex、Claude Code、Gemini CLI，可用 `--global-tools antigravity,codex` 限定；`--remove-global` 卸载全部托管全局规则（Antigravity `rules/AGENTS.md` 若块外有自加规则仅剥托管块并保留文件）、插件与本机交接配置，不删历史交接文档，**不动手工注册的 Hook**。
@@ -49,13 +49,21 @@ python -X utf8 scripts/safe_diff.py --repo /path/to/plain-dir --recent-minutes 3
 - **根目录解析**：`--dir` > `FL_AI_HANDOFF_DIR` > `~/.config/fl-ai-universal/handoff.json` > `~/.fl-ai-handoff`，不进项目 Git。
 - **防越界**：不读不列交接根的上层；拒绝盘符或文件系统根、`~` 本身、工具仓、目标仓内部或其父目录；拦截链接、junction 与 `..` 穿越。
 - **读写分离**：`status` / `latest` / `read` 只读、不建目录；`next` 校验后才建目录，`O_EXCL` 独占写入、编号递增不覆盖；读输出封顶 12 KB，写入超 8 KB 提示 `[SIZE-WARN]`，并输出 `[RELAY-CMD]` 接力口令。
+- **传入正文**：`next --write-stdin` 在建目录前拒绝空白稿和非法 UTF-8 字节。写入后核对 `[FIRST-LINE]` 与 `[LAST-LINE]`，分别显示首个和末个非空行的前 120 个字符。`[WRITTEN=YES]` 只表示已写入，传入前就变成问号的中文仍可能是合法 UTF-8。
+- **想法稿**：`next --stage ideas` 新建的想法稿独占一个稿件名，输出选读提示。接力卡上的下一编号只作预估，按卡中的 `next` 命令落盘，以实际输出为准。已知主稿时用 `read --repo . --task <完整任务名> --file <主稿名>` 读取。`latest --read` 只按编号取最新稿，不判断其是否为复审结论。接力方式见 [联调规范](../multi-agent.md)。
 - **多仓隔离**：`.handoff-meta.json` 记录所属仓，`latest --repo .` 只命中当前仓，否则报 `[REPO-MATCH=NONE]`。
 - **定位范围**：传完整 `--task YYYY-MM-DD-<slug>` 直接打开该目录，不扫同级；`status` 与不带 `--task` 的 `latest` / `next` 会扫描交接根。
 
 ```bash
 python -X utf8 scripts/handoff.py status --repo .
 python -X utf8 scripts/handoff.py latest --repo . --read
-python -X utf8 scripts/handoff.py next --repo . --task my-task --stage impl --model gemini --write-stdin
+```
+
+Windows PowerShell 5.1 的默认管道会丢失中文。直接传正文也要先在当前进程设好输出编码。从 UTF-8 草稿读入时，读取和管道两端都要指定 UTF-8。
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Get-Content -LiteralPath draft.md -Encoding UTF8 | python -X utf8 scripts/handoff.py next --repo . --task my-task --stage impl --model gemini --write-stdin
 ```
 
 ## 四、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
