@@ -25,7 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterable, Iterator
 
 sys.dont_write_bytecode = True
 
@@ -70,6 +70,11 @@ TASK_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 STAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 NUMBERED_MD_RE = re.compile(r"^(\d{2,})-(.+)\.md$", re.IGNORECASE)
+REPLY_STAGE = {
+    "impl": "codereview", "fix": "codereview",
+    "plan": "review", "s3": "review", "gate": "review", "discuss": "discuss",
+}
+SIDE_DRAFT_RE = re.compile(r"^\d+-(?:ideas|third)-", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -708,6 +713,17 @@ def _repo_matches(recorded_repo: str | None, repo_root: Path) -> bool:
     return _norm_path(Path(recorded_repo)) == _norm_path(repo_root)
 
 
+def _review_target(name: str, files: Iterable[NumberedFile]) -> NumberedFile:
+    """Match an existing main draft by exact name without reading its contents."""
+    item = next((f for f in files if f.name == name), None)
+    if item is None:
+        raise ValueError("--target must name an existing safe numbered file in this task.")
+    parts = item.path.stem.split("-", 2)
+    if len(parts) != 3 or parts[1] not in REPLY_STAGE or not MODEL_RE.fullmatch(parts[2]) or ".." in parts[2]:
+        raise ValueError("--target must be a numbered impl, fix, plan, s3, gate or discuss draft.")
+    return item
+
+
 def _build_relay_cmd(
     tool_repo_root: Path,
     handoff_root: Path,
@@ -717,6 +733,8 @@ def _build_relay_cmd(
     *,
     repo_root: Path | None = None,
     prev_file_name: str | None = None,
+    reviewed: NumberedFile | None = None,
+    later_main: tuple[str, ...] = (),
 ) -> str:
     del prev_file_name  # Retained for signature compatibility; do not nudge full reread of prior docs.
     if stage == "ideas":
@@ -733,16 +751,11 @@ def _build_relay_cmd(
         f"先完整读 {multi_agent_ref} 第一至三章，按角色执行。"
     )
     boundary = f"不改前序交接文件，严禁读取/列举 {root_ref} 上层目录及无关目录。"
-    if stage in ("impl", "fix"):
-        reply_stage = "codereview"
-    elif stage in ("plan", "s3", "gate"):
-        reply_stage = "review"
-    elif stage == "discuss":
-        reply_stage = "discuss"
-    else:
+    if stage in ("review", "codereview"):
         # Returning a review does not imply that more work or a fix was authorized.
         return (
             f"{read_scope}\n"
+            "交给原主写方核实，向负责人汇报，需复核时回给复审方。\n"
             "负责人本轮交办：无\n"
             "负责人转发即同意代拟的交办内容。门禁事项不代拟，转发不算批准，须等负责人明说。\n"
             f"在 {repo_ref} 只处理未解除的 🔴 阻断项、待决分歧和本轮交办。待拍板事项先等决定，其他能做的先做完。\n"
@@ -750,13 +763,36 @@ def _build_relay_cmd(
             "新发现或建议同时写进聊天汇报和下一棒短卡。有新想法随稿简记，无新增不凑稿。"
         )
 
+    if stage not in REPLY_STAGE and stage != "third":
+        return (
+            f"{read_scope}\n"
+            f"阶段 {stage} 未登记。接收方仅可只读核对，向负责人报告，不写码、不落稿、不代拟交办。{boundary}"
+        )
+
     handoff_ref = _format_cmd_path((tool_repo_root / "scripts" / "handoff.py").as_posix())
     repo_cmd = _format_cmd_path(repo_ref)
-    draft = "研讨稿" if reply_stage == "discuss" else "复审稿"
-    lines = [
-        read_scope,
-        f"严格只读目标仓库，仅新建本轮{draft}。{boundary}",
-    ]
+    scope = f"--dir {_format_cmd_path(root_ref)} --repo {repo_cmd} --task {_format_cmd_path(target_file.parent.name)}"
+    if stage == "third":
+        if reviewed is None:
+            raise ValueError("third requires a validated --target.")
+        _, source_stage, author = reviewed.path.stem.split("-", 2)
+        reply_stage = REPLY_STAGE[source_stage]
+        read = f"python -X utf8 {handoff_ref} read {scope} --max-bytes 60000 --file"
+        lines = [
+            f"转给复审汇总方，严格只读目标仓库，汇总后只回主写方 {author}。{boundary}",
+            "若你是本轮第三方，提醒误转并停下。若你是主写方，原因不明时先问是否误转。"
+            "确认复审方不可用且无人接替时，按普通复审意见核实下列稿件，注明没有独立汇总及未覆盖范围，跳过汇总写稿命令。",
+            f"先完整读 {multi_agent_ref} 第一至三章和“第三方参与”。按下列顺序指定读稿，截断就调大 --max-bytes 补读。"
+            "先用 latest（不加 --read）看一遍文件名，下面没列出的主线稿按缺口补读，未解除的 🔴 带进汇总。",
+            f"先核对受审主稿、原需求和当前版本：\n{read} {reviewed.name}",
+        ]
+    else:
+        reply_stage = REPLY_STAGE[stage]
+        role = "研讨" if reply_stage == "discuss" else "复审"
+        lines = [
+            read_scope,
+            f"你是{role}方，严格只读目标仓库，仅新建本轮{role}稿，回给{'发起方' if role == '研讨' else '主写方'}。{boundary}",
+        ]
     if reply_stage == "discuss":
         lines.append(f"只研讨，不写码。围绕争议和关键假设讨论，仅在质疑具体事实时抽查 {repo_ref}。")
     elif reply_stage == "codereview":
@@ -770,6 +806,14 @@ def _build_relay_cmd(
         lines.append(
             f"对照原需求评估问题、理由和改动建议，按需查 {repo_ref}。能留到实现后验证的写成验收项，不因此标红。"
         )
+    if stage == "third":
+        if later_main:
+            lines.append("先按编号补读后续主线稿（替换上方 --file），保留未解除的 🔴，核对版本变化：" + "、".join(later_main))
+        lines.extend([
+            "先独立判断并留痕（授权内落稿，否则写在聊天里），再读第三方稿。已看过结论要说明，旧稿交办不沿用：",
+            f"{read} {target_file.name}",
+            "按最新实际版本逐条核实，写明采否依据、来源、分歧和未验项。不可投票解除红灯。仅交一份综合意见。",
+        ])
     if reply_stage != "discuss":
         lines.extend([
             "首行三选一：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行。",
@@ -778,9 +822,10 @@ def _build_relay_cmd(
         ])
     lines.extend([
         "【负责人已拍板豁免项】<按实填>。有新想法随稿简记，无新增不凑稿。",
-        f"用 UTF-8 管道传正文或将 --write-stdin 换成 --input-file <草稿路径>。核对首尾，编号以输出为准（预计 {next_seq_after:02d}）。",
-        f"python -X utf8 {handoff_ref} next --dir {_format_cmd_path(root_ref)} --repo {repo_cmd} "
-        f"--task {_format_cmd_path(target_file.parent.name)} --stage {reply_stage} --model <你的模型名> --write-stdin",
+        "有合规 UTF-8 草稿优先用 --input-file <草稿路径> 替换 --write-stdin，不用 Get-Content 转传。"
+        "PowerShell 5.1 传正文先设 $OutputEncoding=[Text.UTF8Encoding]::new($false)。"
+        f"核对首尾，编号以输出为准（预计 {next_seq_after:02d}）。",
+        f"python -X utf8 {handoff_ref} next {scope} --stage {reply_stage} --model <你的模型名> --write-stdin",
     ])
     return "\n".join(lines)
 
@@ -894,7 +939,7 @@ def cmd_latest(args: argparse.Namespace, tool_repo_root: Path) -> int:
 
     # Keep [FILES] ... [LATEST-FILE] intact for consumers that parse the list.
     main_file = next(
-        (f for f in reversed(selected.files) if not re.match(r"^\d+-ideas-", f.name, re.IGNORECASE)), None
+        (f for f in reversed(selected.files) if not SIDE_DRAFT_RE.match(f.name)), None
     )
     lines.append(f"[LATEST-MAIN] {main_file.name if main_file else '(none)'}")
 
@@ -1008,6 +1053,14 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
 
     stage = _normalize_stage(args.stage)
     model = _normalize_model(args.model)
+    if stage == "third":
+        if not args.target:
+            raise ValueError("--stage third requires --target <main draft filename>.")
+        if args.new_task or not DATED_TASK_RE.fullmatch(args.task or ""):
+            raise ValueError("--stage third requires an existing exact --task YYYY-MM-DD-slug.")
+        _validate_single_segment(args.target, "--target")
+    elif args.target is not None:
+        raise ValueError("--target is only valid with --stage third.")
     date_str = args.stamp or date.today().isoformat()
     if not DATE_RE.match(date_str):
         raise ValueError(f"Invalid --date '{date_str}': expected YYYY-MM-DD.")
@@ -1019,6 +1072,13 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         if DATED_TASK_RE.match(clean_task.lower()):
             task_name = clean_task.lower()
             existing = _locate_task_exact(res.path, task_name)
+            if stage == "third":
+                # Reject wrong tasks/targets before creating directories, locks or metadata.
+                if existing is None:
+                    raise ValueError("--stage third requires an existing task.")
+                if existing.repo and repo_root and not _repo_matches(existing.repo, repo_root):
+                    raise ValueError("--repo does not match the recorded --target task.")
+                _review_target(args.target, existing.files)
             if existing is not None:
                 if args.new_task:
                     raise ValueError(f"Task directory already exists under --new-task: {existing.name}")
@@ -1073,9 +1133,16 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         )
 
     written_status = "DRY-RUN" if args.dry_run else "NO"
+    reviewed = None
+    later_main = ()
     with contextlib.nullcontext() if args.dry_run else _task_write_lock(task_dir):
         # The filename includes the model, so O_EXCL alone cannot protect the numeric prefix.
         existing_files = _list_numbered_files(task_dir, strict=True) if task_dir.is_dir() else []
+        if stage == "third":
+            reviewed = _review_target(args.target, existing_files)
+            later_main = tuple(
+                f.name for f in existing_files if f.seq > reviewed.seq and not SIDE_DRAFT_RE.match(f.name)
+            )
         next_seq = existing_files[-1].seq + 1 if existing_files else 1
         target_file = _validate_rel_inside_root(
             task_dir, Path(f"{next_seq:02d}-{stage}-{model}.md"), boundary_label="handoff task"
@@ -1108,6 +1175,8 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         stage,
         next_seq + 1,
         repo_root=repo_root,
+        reviewed=reviewed,
+        later_main=later_main,
     )
     lines = [
         f"[HANDOFF-ROOT] {res.path.as_posix()}",
@@ -1124,6 +1193,10 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         for tag, line in (("FIRST-LINE", body[0]), ("LAST-LINE", body[-1])):
             preview = line[:120] + ("…" if len(line) > 120 else "")
             lines.append(f"[{tag}] {preview}")
+    if stage in ("discuss", "review", "codereview", "third"):
+        lines.append("[给出稿方] 先在聊天用 3～5 条白话讲核心观点、分歧和影响，再给当前要转的一张卡。")
+    if stage == "third":
+        lines.append("[给出稿方] 标明汇总人，补齐邀请中的焦点、授权、豁免和第三方状态，不代拟交办。")
     if stage in ("review", "codereview"):
         lines.append("[给出稿方] 只在卡内代拟非门禁交办，没交办就保留“无”。在聊天里说明转发的含义。")
     lines.extend(["[RELAY-CMD]", relay_cmd])
@@ -1159,7 +1232,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_latest.add_argument("--task", default=None, help="Task folder name or slug suffix")
     read = p_latest.add_mutually_exclusive_group()
     read.add_argument("--read", action="store_true", help="Include latest file content (capped at --max-bytes)")
-    read.add_argument("--read-main", action="store_true", help="Include latest non-ideas file in the selected task")
+    read.add_argument("--read-main", action="store_true", help="Include latest main draft, skipping ideas and third")
 
     p_read = sub.add_parser("read", help="Read-only: read a specific file inside a handoff task directory")
     add_common(p_read)
@@ -1168,7 +1241,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_next = sub.add_parser("next", help="Allocate next sequential append-only handoff filename (auto-creates root/task dir unless --dry-run)")
     add_common(p_next)
-    p_next.add_argument("--stage", required=True, help="Stage label: impl, codereview, fix, gate, discuss, plan, review, ideas, etc.")
+    p_next.add_argument("--stage", required=True, help="Stage: impl, codereview, fix, gate, discuss, plan, review, ideas, third (requires --target), etc.")
+    p_next.add_argument("--target", help="Only for third: exact main draft filename in the specified dated --task")
     p_next.add_argument("--model", required=True, help="Model slug: gemini, claude, gpt, codex, deepseek, etc.")
     p_next.add_argument("--task", default=None, help="Task slug or existing YYYY-MM-DD-<slug> folder name")
     p_next.add_argument("--new-task", action="store_true", help="Force creating a brand-new task folder")

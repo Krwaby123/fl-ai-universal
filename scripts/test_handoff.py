@@ -368,6 +368,8 @@ class HandoffTest(unittest.TestCase):
                 ("read", *common, "--task", "2026-12-17-target", "--file", "01-impl-gemini.md"),
                 ("latest", *common, "--task", "2026-12-17-target", "--read"),
                 ("next", *common, "--task", "2026-12-17-target", "--stage", "codereview", "--model", "claude", "--dry-run"),
+                ("next", *common, "--task", "2026-12-17-target", "--stage", "third", "--model", "claude",
+                 "--target", "01-impl-gemini.md", "--dry-run"),
             ):
                 rc, out, scanned, metas = run_spied(*argv)
                 self.assertEqual(0, rc, argv)
@@ -376,6 +378,8 @@ class HandoffTest(unittest.TestCase):
                 self.assertNotIn("SIBLING_SECRET", out)
                 self.assertNotIn("2026-12-16-unrelated", out)
             self.assertIn("[NEXT-SEQ] 02", out)
+            self.assertNotIn("TARGET_BODY", out)
+            self.assertFalse((handoff_dir / "2026-12-17-target" / ho.TASK_LOCK_FILENAME).exists())
 
             # Bare slug: names are listed, but unrelated siblings are never opened.
             for argv in (
@@ -715,6 +719,8 @@ class HandoffTest(unittest.TestCase):
                     self.assertIn("不改前序交接文件", card)
                     self.assertIn(f"严禁读取/列举 {root.as_posix()} 上层目录及无关目录", card)
                     self.assertIn("无新增不凑稿", card)
+                    if stage in ("discuss", "review", "codereview"):
+                        self.assertIn("3～5 条", result.stdout.partition("[RELAY-CMD]")[0])
                     if not target_stage:
                         header = result.stdout.split("[RELAY-CMD]")[0]
                         self.assertIn("[给出稿方]", header)
@@ -729,6 +735,8 @@ class HandoffTest(unittest.TestCase):
                         continue
 
                     self._relay_next_args(card, SCRIPTS_DIR / "handoff.py", root, repo, task, target_stage)
+                    self.assertIn("PowerShell 5.1", card)
+                    self.assertIn("不用 Get-Content", card)
                     self.assertIn("预计 02" if is_main else "预计 03", card)
                     self.assertIn("严格只读目标仓库", card)
                     self.assertIn("负责人已拍板豁免项", card)
@@ -747,6 +755,135 @@ class HandoffTest(unittest.TestCase):
                         self.assertIn("safe_diff.py", card)
                         self.assertIn("反例", card)
                         self.assertIn("新发现", card)
+
+    def test_third_card_survives_intervening_review_fix_and_long_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo, root, task = base / "my repo", base / "my handoff", "2026-12-28-third"
+            repo.mkdir()
+            common = ("--dir", str(root), "--home", str(base / "home"), "--repo", str(repo), "--task", task)
+
+            def run(*args: str, body: str = "") -> str:
+                result = _run_handoff(*args, *common, stdin_text=body)
+                self.assertEqual(0, result.returncode, result.stderr)
+                return result.stdout
+
+            def write(stage: str, model: str, body: str, *args: str) -> str:
+                return run("next", "--stage", stage, "--model", model, *args, "--write-stdin", body=body)
+
+            write("impl", "writer-a", "原方案")
+            main = "01-impl-writer-a.md"
+            write("codereview", "reviewer", "🔴 导出有遗漏")
+            write("ideas", "writer-a", "以后再看")
+            write("third", "early", "旧分稿", "--target", main)
+            write("fix", "writer-a", "修复待核")
+            feedback = "独立意见" * 1500 + "末尾证据"
+            out = write("third", "peer", feedback, "--target", main)
+            header, _, card = out.partition("[RELAY-CMD]\n")
+            self.assertIn("3～5 条", header)
+            self.assertIn("复审汇总方", card)
+            self.assertIn("只回主写方 writer-a", card)
+            self.assertIn("没有独立汇总", card)
+            self.assertIn("未覆盖范围", card)
+            self.assertIn("safe_diff.py", card)
+            self.assertNotIn("负责人本轮交办", card)
+            self.assertNotIn("独立意见", card)
+            self.assertNotIn("03-ideas", card)
+            self.assertNotIn("04-third", card)
+            self.assertIn("02-codereview-reviewer.md、05-fix-writer-a.md", card)
+            self.assertLess(card.index(main), card.index("02-codereview"))
+            self.assertLess(card.index("先独立判断"), card.index("06-third-peer.md"))
+            self.assertIn("未解除的 🔴", card)
+
+            # Check the two exact reads before replaying them in an otherwise blank session.
+            commands = re.findall(r"^python -X utf8 .+ read .+$", card, re.MULTILINE)
+            self.assertEqual(2, len(commands))
+            for command, name, tail in zip(commands, (main, "06-third-peer.md"), ("原方案", "末尾证据")):
+                args = shlex.split(command)
+                self.assertEqual(["python", "-X", "utf8", (SCRIPTS_DIR / "handoff.py").as_posix(), "read",
+                                  "--dir", root.as_posix(), "--repo", repo.as_posix(), "--task", task,
+                                  "--max-bytes", "60000", "--file", name], args)
+                read = _run_handoff(*args[4:], "--home", str(base / "home"))
+                self.assertEqual(0, read.returncode, read.stderr)
+                self.assertTrue(read.stdout.strip().endswith(tail))
+            self.assertIn("=== CONTENT: 05-fix-writer-a.md ===", run("latest", "--read-main"))
+            self.assertIn("=== CONTENT: 06-third-peer.md ===", run("latest", "--read"))
+            args = self._relay_next_args(card, SCRIPTS_DIR / "handoff.py", root, repo, task, "codereview")
+            reply = _run_handoff(*(a if a != "<你的模型名>" else "reviewer" for a in args),
+                                 "--home", str(base / "home"), stdin_text="🔴 02 的阻断仍待核实")
+            self.assertEqual(0, reply.returncode, reply.stderr)
+            self.assertIn("07-codereview-reviewer.md", reply.stdout)
+            self.assertIn("交给原主写方", reply.stdout)
+
+    def test_third_stage_routing_and_unknown_read_only(self) -> None:
+        root = Path("handoff")
+        for stage, reply in (("discuss", "discuss"), ("plan", "review"), ("s3", "review"),
+                             ("gate", "review"), ("impl", "codereview"), ("fix", "codereview")):
+            with self.subTest(stage=stage):
+                path = root / "task" / f"01-{stage}-author.md"
+                reviewed = ho.NumberedFile(1, path.name, path, 0, 10)
+                card = ho._build_relay_cmd(REPO_ROOT, root, path.with_name("02-third-peer.md"),
+                                           "third", 3, reviewed=reviewed)
+                self.assertIn(f"--stage {reply} --model", card)
+                self.assertNotIn("先按编号补读", card)
+                self.assertIn("先用 latest（不加 --read）看一遍文件名，下面没列出的主线稿按缺口补读，未解除的 🔴 带进汇总。", card)
+                self.assertEqual("首行三选一" in card, reply != "discuss")
+        for stage in ("walkthrough", "summary", "relay"):
+            card = ho._build_relay_cmd(REPO_ROOT, root, root / "task" / f"01-{stage}-a.md", stage, 2)
+            self.assertIn("只读", card)
+            self.assertNotIn("只处理未解除", card)
+            self.assertNotIn("负责人本轮交办", card)
+            self.assertNotIn(" next ", card)
+
+    def test_third_invalid_target_never_creates_task_lock_or_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root, task = base / "handoff", "2026-12-28-rejected"
+            folder = root / task
+            folder.mkdir(parents=True)
+            for name in ("01-ideas-a.md", "02-third-b.md", "03-codereview-c.md", "04-discuss-a.md"):
+                (folder / name).write_text("私人正文", encoding="utf-8")
+            (folder / "05-impl-a.md").mkdir()
+            (root / "06-plan-a.md").write_text("outside", encoding="utf-8")
+            other_repo = base / "other-repo"
+            other_repo.mkdir()
+            (folder / ho.TASK_META_FILENAME).write_text('{"repo":"different"}', encoding="utf-8")
+            try:
+                (folder / "07-plan-a.md").symlink_to(root / "06-plan-a.md")
+            except OSError:
+                pass
+            before = set(root.rglob("*"))
+            for flags in (
+                ("--task", task, "--stage", "third"),
+                ("--task", task, "--stage", "impl", "--target", "04-discuss-a.md"),
+                ("--task", "rejected", "--stage", "third", "--target", "04-discuss-a.md"),
+                ("--task", "2026-12-28-absent", "--stage", "third", "--target", "04-discuss-a.md"),
+                ("--task", task, "--stage", "third", "--target", "04-discuss-a.md", "--repo", str(other_repo)),
+                *(("--task", task, "--stage", "third", "--target", name) for name in (
+                    "../06-plan-a.md", "06-plan-a.md", "01-ideas-a.md", "02-third-b.md",
+                    "03-codereview-c.md", "05-impl-a.md", "07-plan-a.md")),
+            ):
+                with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()) as err:
+                    with mock.patch.object(sys, "stdin", io.StringIO("不应写入")):
+                        rc = ho.main(["next", "--dir", str(root), "--home", str(base / "home"),
+                                      "--model", "reviewer", "--write-stdin", *flags])
+                    self.assertEqual(2, rc)
+                    self.assertNotIn("私人正文", err.getvalue())
+                    self.assertEqual(before, set(root.rglob("*")))
+            # A file disappearing after preflight must still be rejected before publication.
+            name = "04-discuss-a.md"
+            original_list = ho._list_numbered_files
+
+            def lose_target(path: Path, *, strict: bool = False):
+                files = original_list(path, strict=strict)
+                return [f for f in files if not strict or f.name != name]
+
+            with mock.patch.object(ho, "_list_numbered_files", side_effect=lose_target), \
+                    mock.patch.object(sys, "stdin", io.StringIO("不应写入")), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(2, ho.main(["next", "--dir", str(root), "--home", str(base / "home"),
+                                             "--task", task, "--model", "peer", "--stage", "third",
+                                             "--target", name, "--write-stdin"]))
+            self.assertEqual(before | {folder / ho.TASK_LOCK_FILENAME}, set(root.rglob("*")))
 
     def test_review_cards_keep_both_blockers_and_link_to_detailed_checks(self) -> None:
         root = Path("handoff")

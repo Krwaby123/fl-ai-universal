@@ -56,17 +56,20 @@ python -X utf8 scripts/safe_diff.py --repo /path/to/plain-dir --recent-minutes 3
 - **防越界**：不读不列交接根的上层；拒绝盘符或文件系统根、`~` 本身、工具仓、目标仓内部或其父目录；拦截链接、junction 与 `..` 穿越。
 - **并发写入**：`next` 先验正文，再锁定任务目录内的 `.handoff.lock`，重新取号并用 `O_EXCL` 新建稿件。同一任务的写入方都需使用新版脚本。锁随进程退出释放，勿删除锁文件。预估编号不占号，以写入输出为准。`status`、`latest`、`read` 和 `--dry-run` 不建目录或锁文件。
 - **传入正文**：`--write-stdin` 和 `--input-file` 二选一，拒绝空白稿和非法 UTF-8。文件方式要求 `--repo`，只读该仓或系统临时目录 `ai-scratch/<仓库目录名>/` 下明确指定的普通文件，拒绝链接和交接目录。去除文件开头的 UTF-8 BOM，保留换行，不改源稿。
-- **核对结果**：`[FIRST-LINE]` 和 `[LAST-LINE]` 各显示首末非空行的前 120 个字符。`[WRITTEN=YES]` 只表示已写入，无法识别上游已转成问号的中文。读输出默认封顶 12 KB，写入超 8 KB 提示 `[SIZE-WARN]`。只转发填好的 `[RELAY-CMD]` 正文，见[联调规范](../multi-agent.md)。
-- **最新稿与主稿**：`next --stage ideas` 与主稿共用编号。`latest --read` 仍读编号最大的稿件。`[LATEST-MAIN]` 指出同一任务中最近的非想法稿，`latest --read-main` 读它。只有想法稿时显示 `(none)`，不回退到其他任务。非想法稿不一定是放行结论。
+- **核对结果**：`[FIRST-LINE]` 和 `[LAST-LINE]` 各显示首末非空行的前 120 个字符。`[WRITTEN=YES]` 只表示已写入，无法识别上游已转成问号的中文。读输出默认封顶 12 KB，写入超 8 KB 提示 `[SIZE-WARN]`。遇 `[OUTPUT CAPPED …]` 调大 `--max-bytes` 补读，勿转发残卡。按[联调规范](../multi-agent.md)填好当前一张卡，`[给出稿方]` 提示不随卡转发。
+- **最新稿与主稿**：所有阶段共用编号。`latest --read` 读编号最大的稿件。`[LATEST-MAIN]` 和 `latest --read-main` 跳过文件名中编号后的 `ideas-`、`third-` 前缀，仅有这些稿时显示 `(none)`，不回退到其他任务。清单仍列出所有编号稿。
+- **第三方交稿**：`next --stage third` 必须给已有任务的完整 `--task` 和同任务受审主稿的准确文件名 `--target`，不能新建任务。只核对文件名和边界，不读主稿正文。汇总卡列出两份指定稿及中间主线稿。按受审阶段决定汇总写稿命令，`impl/fix → codereview`、`plan/s3/gate → review`、`discuss → discuss`。其他阶段不能作目标。未登记阶段的普通 `next` 只给只读提示。
 - **多仓隔离**：`.handoff-meta.json` 记录所属仓，`latest --repo .` 只命中当前仓，否则报 `[REPO-MATCH=NONE]`。
 - **定位范围**：传完整 `--task YYYY-MM-DD-<slug>` 直接打开该目录，不扫同级；`status` 与不带 `--task` 的 `latest` / `next` 会扫描交接根。
 
 ```bash
 python -X utf8 scripts/handoff.py status --repo .
 python -X utf8 scripts/handoff.py latest --repo . --read
+# 邀请时把这行换成本次主稿、任务和模型，给第三方用。第三方写完才转汇总卡
+python -X utf8 D:/fl-ai-universal/scripts/handoff.py next --repo D:/demo --task 2026-12-28-demo --stage third --target 01-impl-claude.md --model gemini --write-stdin
 ```
 
-Windows PowerShell 5.1 已有 UTF-8 草稿时，直接传文件路径可绕开默认 ASCII 管道。下面以系统临时目录中已备好的草稿为例，执行时替换任务名和模型名。直接传正文时先在当前进程设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`。
+Windows PowerShell 5.1 已有 UTF-8 草稿时，优先直接传文件路径，勿用 `Get-Content` 转传。下面以系统临时目录中已备好的草稿为例，执行时替换任务名和模型名。直接传正文时先在当前进程设置 `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`。
 
 ```powershell
 $draft = Join-Path $env:TEMP "ai-scratch\$(Split-Path -Leaf (Get-Location).Path)\draft.md"
