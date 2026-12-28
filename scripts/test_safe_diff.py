@@ -61,11 +61,36 @@ class SafeDiffTests(unittest.TestCase):
             self.assertIn("app.py", out)
             self.assertIn("helper.py", out)
             self.assertIn("return 'hello'", out)
+            self.assertIn("   M app.py", out)
+            self.assertNotIn("[STAGED]", out)
             self.assertIn("1: def add(a, b):", out)
 
             # Strictly read-only: staging area must remain untouched.
             staged = _git(repo, "diff", "--cached", "--name-only").stdout.strip()
             self.assertEqual(staged, "")
+
+    def test_mixed_index_and_worktree_keep_both_columns_even_when_net_diff_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            app = repo / "app.py"
+            app.write_bytes(b"base\n")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "-m", "init")
+            app.write_bytes(b"staged\n")
+            (repo / "new.py").write_bytes(b"new\n")
+            _git(repo, "add", "app.py", "new.py")
+            app.write_bytes(b"base\n")
+            for flags in ([], ["--stat"]):
+                code, out, err = _run_cli(["--repo", str(repo), *flags])
+                self.assertEqual(0, code, err)
+                self.assertIn("  MM app.py", out)
+                self.assertIn("  A  new.py", out)
+                self.assertIn("[STAGED]", out)
+                self.assertIn("git diff --cached --stat", out)
+                if not flags:
+                    self.assertIn("MM app.py ([NO-DIFF])", out)
+            self.assertEqual("staged\n", _git(repo, "show", ":app.py").stdout)
 
     def test_10000_line_untracked_python_file_truncated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

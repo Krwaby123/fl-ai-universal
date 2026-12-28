@@ -1350,6 +1350,43 @@ class LosslessUpdateTest(unittest.TestCase):
             self.assertEqual("NEEDS-CONFIRM", res_end.status)
             self.assertEqual(tampered_end, agents.read_bytes())
 
+    def test_partial_update_recovery_after_second_replace_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = base / "home"
+            for tool in ("codex", "claude"):
+                (home / f".{tool}").mkdir(parents=True)
+            src = self._make_fake_source(base / "v1")
+            sp.setup_global(src, home, tools=["codex", "claude"])
+            newer = self._make_fake_source(base / "v2", rule4_extra="新版强化")
+            (src / sp.TEMPLATE_REL_PATH).write_bytes((newer / sp.TEMPLATE_REL_PATH).read_bytes())
+            preview = sp.update_managed(src, home, dry_run=True)
+            first, second = [t for t in preview.targets if t.op == "UPDATE"]
+            original = second.path.read_bytes()
+            replace = sp.os.replace
+
+            def fail_second(tmp_path, dest):
+                if dest == second.path:
+                    raise PermissionError("second target locked")
+                return replace(tmp_path, dest)
+
+            with mock.patch.object(sp.os, "replace", side_effect=fail_second):
+                with self.assertRaisesRegex(PermissionError, "second target locked"):
+                    sp.update_managed(src, home, expect_plan=preview.plan_digest)
+            self.assertEqual(first.new_bytes, first.path.read_bytes())
+            self.assertEqual(original, second.path.read_bytes())
+            self.assertFalse(list(second.path.parent.glob(second.path.name + ".*.tmp")))
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(src, home, expect_plan=preview.plan_digest)
+
+            second.path.write_bytes(b"# User notes\n\n" + original)
+            retry = sp.update_managed(src, home, dry_run=True)
+            self.assertEqual([second.path], [t.path for t in retry.targets if t.op == "UPDATE"])
+            sp.update_managed(src, home, expect_plan=retry.plan_digest)
+            self.assertEqual(first.new_bytes, first.path.read_bytes())
+            self.assertEqual(b"# User notes\n\n" + second.new_bytes, second.path.read_bytes())
+            self.assertEqual("UP-TO-DATE", sp.update_managed(src, home, dry_run=True).status)
+
     def test_blocker2_stale_plan_aborts_whole_batch_and_never_overwrites_outer_edits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

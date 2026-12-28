@@ -16,10 +16,15 @@
 - **本机排除**：`--exclude-local-git` 只写当前仓 `info/exclude`，linked worktree 同样适用，不改 `.gitignore`；父仓子目录与坏 `.git` 自动跳过。
 
 ```bash
+# 更新按范围选一组，使用同组预览的指纹。中断后按 [AI_SETUP.md] 第二节重新预览
 python -X utf8 scripts/setup_project.py --update --dry-run
-python -X utf8 scripts/setup_project.py --update --target /path/to/project --dry-run
 python -X utf8 scripts/setup_project.py --update --expect-plan <64位指纹>
-python -X utf8 scripts/setup_project.py --update --confirm-delete --expect-plan <64位指纹>
+
+python -X utf8 scripts/setup_project.py --update --target /path/to/project --dry-run
+python -X utf8 scripts/setup_project.py --update --target /path/to/project --expect-plan <64位指纹>
+# 仅经确认清理时，用下一行替代上一行
+python -X utf8 scripts/setup_project.py --update --target /path/to/project --confirm-delete --expect-plan <64位指纹>
+
 python -X utf8 scripts/setup_project.py --target /path/to/project --dry-run
 python -X utf8 scripts/setup_project.py --target /path/to/project --exclude-local-git
 python -X utf8 scripts/setup_project.py --global --global-tools antigravity,codex --dry-run
@@ -31,6 +36,7 @@ python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff   # �
 ## 二、`safe_diff.py` — 跨目录 12 KB 只读预算守卫
 
 - **硬封顶与状态首行**：首行恒为 `[safe_diff] Mode=GIT|NON-GIT Scan=COMPLETE|PARTIAL Diff=AVAILABLE|UNAVAILABLE Budget=<bytes>`，输出不超过 `--max-bytes`。
+- **暂存范围**：默认清单和 `--stat` 保留 Git 双列状态，左列为暂存区，右列为工作区。`MM` 表示两边都有修改。看到 `[STAGED]` 时，即使显示 `[NO-DIFF]` 也要单独核对暂存内容。先在目标仓运行 `git diff --cached --stat`，再用 `git diff --cached -- <文件>` 逐个检查。
 - **保核心、不藏空白**：按源码 → 配置/SQL → 测试 → 文档排序；空白变化照常显示原始 diff，不用 `-w`，防字符串、缩进等语义变化被藏；单文件超 150 行或新文件超 6 KB 熔断，保留 `@@` 头与 `--file --lines` 钻取命令。
 - **非 Git 降级**：无 `.git` 或未装 `git` 时切 `Mode=NON-GIT`，只读元数据；扫描上限 2,000 项 / 深度 8 / 5s，跳过链接与离线云占位；坏 `.git` 退出 `2`，不误报 Clean。
 - **只读边界**：借 `--no-optional-locks` 等参数保证普通仓不刷新 `.git/index`；**不覆盖 partial clone 按需拉取与 `filter.*.clean` 外部过滤器**。默认比较 `HEAD` 与工作树，只看暂存区用 `git diff --cached --stat`。

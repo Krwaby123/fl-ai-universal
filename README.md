@@ -54,10 +54,13 @@ python -X utf8 scripts/setup_project.py --global --dry-run
 python -X utf8 scripts/setup_project.py --global
 python -X utf8 scripts/setup_project.py --remove-global
 
-# 3. 已有用户无损更新（先预览拿 PLAN-DIGEST，仅刷新校验通过的托管区，不新建不回填）
+# 3. 已有用户更新，按范围选一组。仅在 CLEAN 时直接使用同组预览的 PLAN-DIGEST
+# 仅全局
 python -X utf8 scripts/setup_project.py --update --dry-run
-python -X utf8 scripts/setup_project.py --update --target /path/to/your-project --dry-run
 python -X utf8 scripts/setup_project.py --update --expect-plan <PLAN-DIGEST>
+# 全局和指定项目
+python -X utf8 scripts/setup_project.py --update --target /path/to/your-project --dry-run
+python -X utf8 scripts/setup_project.py --update --target /path/to/your-project --expect-plan <PLAN-DIGEST>
 
 # 4. 只读查看任意仓库改动，封顶 12 KB
 python -X utf8 scripts/safe_diff.py --repo /path/to/any-repo

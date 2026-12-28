@@ -34,6 +34,7 @@
      - 若用户只更新安全项，确认后去掉 `--dry-run` 仅附 `--expect-plan <指纹>` 执行；
      - 若用户明确同意清理列出的未改动官方旧文件及列出的空目录（如已停用的 `human-sync-gate/SKILL.md`），才附 `--confirm-delete --expect-plan <指纹>` 执行。
    - 若落盘时返回 **`[PLAN-STALE]`**（目标文件在预览后被改动）：脚本已自动整批零写入中止，须重新执行第 2 步预览并向用户汇报。
+   - 若写入或删除途中报错或被中断，已完成的操作不会自动回滚。保留原预览清单和报错，排除故障后用原范围重新预览（保留 `--target`、`--global-tools` 等参数）。核对并汇报已完成、待处理和无法确认的项，再按新预览走第 3 步。不得沿用旧指纹或自动重放删除命令。
 
 ---
 
@@ -90,11 +91,12 @@ python -X utf8 "<本仓路径>/scripts/setup_project.py" --remove-global --dry-r
 ## 四、常用维护命令
 
 ```bash
-# 拉取最新版后无损更新（先预览拿 [PLAN-DIGEST]，无冲突无删文件直接带 --expect-plan 落盘）
+# 按范围选一组，按第二节门禁使用同组预览指纹。仅全局示例
 python -X utf8 "<本仓路径>/scripts/setup_project.py" --update --dry-run
-python -X utf8 "<本仓路径>/scripts/setup_project.py" --update --target "<项目路径>" --dry-run
 python -X utf8 "<本仓路径>/scripts/setup_project.py" --update --expect-plan <64位指纹>
-python -X utf8 "<本仓路径>/scripts/setup_project.py" --update --confirm-delete --expect-plan <64位指纹>
+# 全局和指定项目
+python -X utf8 "<本仓路径>/scripts/setup_project.py" --update --target "<项目路径>" --dry-run
+python -X utf8 "<本仓路径>/scripts/setup_project.py" --update --target "<项目路径>" --expect-plan <64位指纹>
 
 # 独立补配 / 修改 / 取消本机交接目录，同步已装全局规则，不删历史交接文件
 python -X utf8 "<本仓路径>/scripts/setup_project.py" --handoff-dir default

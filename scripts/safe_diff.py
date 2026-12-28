@@ -169,6 +169,7 @@ class ScanState:
 class ChangeEntry:
     path: str
     status: str  # M, A, D, R, ??, etc.
+    xy: str | None = None  # Original index/worktree columns for tracked paths in git status.
     orig_path: str | None = None
     added: int | None = None
     deleted: int | None = None
@@ -762,7 +763,7 @@ def parse_git_status_porcelain_z(
                 entries.append(ChangeEntry(path=path, status="??"))
         else:
             code = _compact_status_code(xy)
-            entries.append(ChangeEntry(path=path, status=code, orig_path=orig_path))
+            entries.append(ChangeEntry(path=path, status=code, orig_path=orig_path, xy=xy))
 
     # Collapse top-level/shared-dir untracked files if many individual files sit in one dir.
     return _collapse_grouped_untracked(entries, cfg.max_untracked_per_dir)
@@ -1158,7 +1159,7 @@ def format_manifest_line(entry: ChangeEntry) -> str:
     if entry.skip_reason:
         meta_parts.append(f"[{entry.skip_reason}]")
     meta = f" ({', '.join(meta_parts)})" if meta_parts else ""
-    return f"  {entry.status:<2} {arrow}{meta}"
+    return f"  {entry.xy or entry.status:<2} {arrow}{meta}"
 
 
 def parse_line_range(spec: str) -> tuple[int, int]:
@@ -1381,8 +1382,13 @@ def build_report(
     header_lines = [
         f"[safe_diff] Repo: {repo_root.name} | Scope: {scope_desc} | Budget: {format_size(cfg.max_bytes)}",
         f"Summary: {len(entries)} item(s) (+{total_add}/-{total_del}), {skipped_cnt} auto-skipped/collapsed",
-        "Manifest (priority: source -> config -> tests -> docs):",
     ]
+    if any(e.xy and e.xy[0] != " " and e.status != "U" for e in entries):
+        header_lines.append(
+            "[STAGED] XY = index/worktree. Staged changes may be hidden even with [NO-DIFF]. "
+            "Review separately in this repo: git diff --cached --stat"
+        )
+    header_lines.append("Manifest (priority: source -> config -> tests -> docs):")
     for e in entries:
         header_lines.append(format_manifest_line(e))
 
