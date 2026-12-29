@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import shlex
@@ -337,6 +338,113 @@ class HandoffTest(unittest.TestCase):
             self.assertEqual(0, p_man.returncode, p_man.stderr)
             self.assertIn("[MATCH=UNRECORDED-FALLBACK]", p_man.stdout)
             self.assertIn("Manual plan", p_man.stdout)
+
+    def test_repo_conflict_blocks_explicit_reads_and_writes_before_allocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root, repo_a, repo_b = base / "handoff", base / "a", base / "b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            task = "2026-12-28-export"
+            folder = root / task
+            folder.mkdir(parents=True)
+            (folder / ho.TASK_META_FILENAME).write_text(json.dumps({"repo": repo_a.as_posix()}), encoding="utf-8")
+            (folder / "01-impl-one.md").write_bytes(b"A-only")
+            before = {p.name: p.read_bytes() for p in folder.iterdir()}
+            common = ("--dir", str(root), "--home", str(base / "home"), "--repo", str(repo_b))
+            write = ("next", "--date", "2026-12-28", "--model", "two", "--write-stdin")
+            for selector in (task, "export"):
+                for flags in (
+                    ("latest", "--read-main"),
+                    ("read", "--file", "01-impl-one.md"),
+                    (*write, "--stage", "codereview"),
+                    (*write, "--stage", "plan", "--dry-run"),
+                    (*write, "--stage", "impl", "--new-task"),
+                ):
+                    with self.subTest(selector=selector, flags=flags):
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                                mock.patch.object(sys, "stdin", io.StringIO("B-only")):
+                            rc = ho.main([*flags, *common, "--task", selector])
+                        self.assertEqual(2, rc)
+                        self.assertIn("--repo", err.getvalue())
+                        self.assertNotIn("A-only", out.getvalue() + err.getvalue())
+                        self.assertEqual(before, {p.name: p.read_bytes() for p in folder.iterdir()})
+
+    def test_damaged_repo_record_never_becomes_an_unrecorded_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root, task = base / "handoff", "2026-12-28-export"
+            folder = root / task
+            folder.mkdir(parents=True)
+            meta = folder / ho.TASK_META_FILENAME
+            (folder / "01-impl-one.md").write_bytes(b"not for another repo")
+            manual = root / "2026-12-27-manual"
+            manual.mkdir()
+            (manual / "01-plan-one.md").write_bytes(b"legacy")
+            for broken in (b'{"repo":', b'{}', b'{"repo":42}'):
+                with self.subTest(broken=broken):
+                    meta.write_bytes(broken)
+                    self.assertEqual([manual.name], [t.name for t in ho._discover_tasks(root)])
+                    with self.assertRaisesRegex(ValueError, "ownership"):
+                        ho._select_task(root, task, base / "other")
+                    with self.assertRaisesRegex(ValueError, "ownership"):
+                        ho._read_task_meta(folder)
+                    self.assertEqual(broken, meta.read_bytes())
+
+    def test_same_slug_uses_own_repo_or_creates_a_distinct_dated_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root, repo_a, repo_b = base / "handoff", base / "a", base / "b"
+            common = ("--dir", str(root), "--home", str(base / "home"), "--task", "export")
+            for repo, stamp in ((repo_a, "2026-12-27"), (repo_b, "2026-12-28")):
+                repo.mkdir()
+                result = _run_handoff("next", *common, "--repo", str(repo), "--date", stamp,
+                                      "--stage", "impl", "--model", "one", "--write-stdin", stdin_text=repo.name)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(f"[TASK] {stamp}-export (new)", result.stdout)
+                self.assertEqual(repo.name, (root / f"{stamp}-export" / "01-impl-one.md").read_text(encoding="utf-8"))
+
+            # Ambiguous without a repo. An explicit repo must pick the right one even if older.
+            for flags in (("read", "--file", "01-impl-one.md"), ("latest", "--read")):
+                result = _run_handoff(*flags, *common, "--repo", str(repo_a))
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("[TASK] 2026-12-27-export", result.stdout)
+                self.assertTrue(result.stdout.strip().endswith("\na"))
+            result = _run_handoff("next", *common, "--repo", str(repo_a), "--stage", "review", "--model", "two",
+                                  "--write-stdin", stdin_text="A review")
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn("[TASK] 2026-12-27-export (reused)", result.stdout)
+            self.assertFalse((root / "2026-12-28-export" / "02-review-two.md").exists())
+
+    def test_write_rechecks_repo_after_another_writer_claims_manual_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo = base / "repo"
+            repo.mkdir()
+            original_lock = ho._task_write_lock
+
+            @contextlib.contextmanager
+            def lock_after_competing_writer(folder: Path):
+                with original_lock(folder):
+                    (folder / ho.TASK_META_FILENAME).write_text(json.dumps({"repo": str(base / "other")}), encoding="utf-8")
+                    yield
+
+            for stage in ("codereview", "third"):
+                task = f"2026-12-28-{stage}"
+                folder = base / "handoff" / task
+                folder.mkdir(parents=True)
+                (folder / "01-impl-one.md").write_bytes(b"manual")
+                args = ["next", "--dir", str(folder.parent), "--home", str(base / "home"), "--repo", str(repo),
+                        "--task", task, "--stage", stage, "--model", "two", "--write-stdin"]
+                if stage == "third":
+                    args.extend(["--target", "01-impl-one.md"])
+                with self.subTest(stage=stage), mock.patch.object(ho, "_task_write_lock", lock_after_competing_writer), \
+                        mock.patch.object(sys, "stdin", io.StringIO("review")), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(2, ho.main(args))
+                    self.assertIn("--repo", err.getvalue())
+                    self.assertTrue((folder / ho.TASK_META_FILENAME).is_file())
+                    self.assertEqual(["01-impl-one.md"], [p.name for p in folder.glob("*.md")])
 
     def test_explicit_task_lookup_never_reads_unrelated_siblings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -780,6 +888,9 @@ class HandoffTest(unittest.TestCase):
             feedback = "独立意见" * 1500 + "末尾证据"
             out = write("third", "peer", feedback, "--target", main)
             header, _, card = out.partition("[RELAY-CMD]\n")
+            self.assertIn(f"[REVIEW-TARGET] {main}", header)
+            self.assertEqual((f"受审主稿：{main}\n\n" + feedback).encode("utf-8"),
+                             (root / task / "06-third-peer.md").read_bytes())
             self.assertIn("3～5 条", header)
             self.assertIn("复审汇总方", card)
             self.assertIn("只回主写方 writer-a", card)

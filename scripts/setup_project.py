@@ -27,6 +27,8 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from functools import wraps
+from inspect import signature
 from typing import Iterator
 
 if sys.platform.startswith("win"):
@@ -49,7 +51,7 @@ from handoff import (  # noqa: E402
     save_handoff_config,
     validate_handoff_root,
 )
-from safe_diff import FILE_ATTRIBUTE_REPARSE_POINT, GitProbeResult, probe_git_repo  # noqa: E402
+from safe_diff import FILE_ATTRIBUTE_REPARSE_POINT, GitCommandError, GitProbeResult, probe_git_repo, run_git  # noqa: E402
 
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -194,6 +196,21 @@ HISTORICAL_TEMPLATES: tuple[tuple[str, bool, bool, bool, str], ...] = (
         "4. **动手前复述与先确认**：中大型改动先用自己的话在 5 行内复述问题、目标、前提与不做范围，涉及数据/状态再列状态流转与 3 条底线，已获批准不再追问；不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认。\n"
         "5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`，只确认范围时加 `--stat`；禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审或接力时按需读 `<fl-ai-universal>/multi-agent.md`。\n"
         "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n",
+    ),
+    (
+        "13f494b", True, True, True,
+        "# AGENTS.md\n"
+        "\n"
+        "> 能由脚本、测试、linter 强制的规矩不写进来，这里保留判断原则、行为底线和命令入口。\n"
+        "\n"
+        "**能力与成本权衡**：先在授权范围内把任务做对，再降低完成整件事的成本。证据不够就继续读和验。发现问题或有更好方案时，开工前会影响做法的先列出供评估，开工后先做完能做的，再随汇报说明理由。编写或维护文档、规则、提示词、Skill 和自动化流程时，先保证目标读者能正确理解、独立判断、执行和验证，再减少冗余。改动关键指引时，用实际场景或典型反例核对，不为篇幅或格式省掉必要的条件、例外或证据。\n"
+        "\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与临时文件**：只改当前目标范围，不做目标外重构；调整他人存量旧逻辑留回退线索，自写新代码保持干净不留废弃注释。临时文件依次放宿主指定的会话临时目录、系统临时目录下的 `ai-scratch/<项目名>/`，仅沙箱禁止仓外写入时用仓内 `.ai-scratch/`，不为此改 `.gitignore`；收尾只删本会话自建的临时项，无需按第 4 条确认，严禁整根或通配删除 `ai-scratch` 与系统临时目录，并用 `git status --short` 确认无杂文件。\n"
+        "4. **动手前复述与先确认**：中大型改动先用自己的话在 5 行内复述问题、目标、前提与不做范围，涉及数据/状态再列状态流转与 3 条底线，已获批准不再追问；不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`，只确认范围时加 `--stat`；禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审或接力时按需读 `<fl-ai-universal>/multi-agent.md`。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n"
     ),
 )
 
@@ -485,11 +502,9 @@ def build_append_agents_block(source_ref: str, stamp: str, *, template_text: str
         "---\n\n"
         f"## {REPO_NAME} 接入补充（{stamp} · 来自 {REPO_NAME}）\n\n"
         f"{principle}\n\n"
-        f"1. **省上下文看改动**：查看当前工作区改动或跨模型复审统一执行 "
-        f"`python -X utf8 {safe_diff_ref} --repo .`"
-        "（严格只读不碰暂存区、12 KB 字节硬封顶；非 Git 目录自动降级为只读最近修改清单，坏仓报错不误判 Clean）。\n"
-        f"2. **多模型协同联调（按需读取）**：仅进入多模型评审/编码接力时按需读取 "
-        f"`{multi_agent_ref}`（日常单模型小改不预读）。\n"
+        f"1. **省上下文看改动**：查看改动用`python -X utf8 {safe_diff_ref} --repo .`（占位符换成本机仓路径），看范围加 `--stat`。"
+        "缺脚本先看 `git status --short`，逐文件核对工作区和暂存区。禁裸跑全量 `git diff` 或盲读大文件。\n"
+        f"2. **多模型协同联调**：仅联调时按需读 `{multi_agent_ref}`。\n"
     )
     return _wrap_managed_block("project", _mode_from_source_ref(source_ref), stamp, body_lf)
 
@@ -1316,19 +1331,55 @@ def _remove_block_span(raw_text: str, span: ManagedBlockSpan, *, trim_leading_bl
     return trimmed_before + after
 
 
-def _strip_managed_block(raw_text: str, *, require_global_scope: bool = True) -> tuple[str, int, str | None]:
-    """Remove all valid managed blocks (scoped to global when require_global_scope=True) while preserving outer EOL bytes."""
+def _strip_verified_global_rules(
+    raw_text: str, home_dir: Path, *, is_plugin: bool
+) -> tuple[str | None, str | None]:
+    """Return the remaining text (empty means delete), or None to preserve the file and an optional warning."""
     spans, err = _parse_managed_blocks(raw_text)
     if err is not None:
-        return raw_text, 0, err
-    targets = [s for s in spans if (s.is_global if require_global_scope else True)]
+        return None, err
+    if any(s.header.scope == "__invalid__" for s in spans):
+        return None, "USER-MODIFIED: invalid managed block header"
+    targets = [s for s in spans if s.is_global]
+    if len(targets) > 1:
+        return None, f"MULTI-BLOCK: found {len(targets)} global blocks; review them before uninstalling"
+    if is_plugin and targets:
+        markers, _ = _find_standalone_full_markers(raw_text)
+        if markers:
+            return None, "MULTI-BLOCK: both a global block and legacy full marker are present"
+    if not targets and not is_plugin:
+        return None, None
+
+    # Fingerprinted blocks are self-contained. Only legacy installs need the original rendering inputs.
+    repo = _SCRIPTS_DIR.parent
+    template = ""
+    handoff_candidates: list[str] = []
+    if not targets or targets[0].header.is_legacy:
+        try:
+            template = (repo / TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+            configured = load_handoff_config(home_dir)
+        except (ValueError, OSError) as exc:
+            return None, f"Cannot verify legacy global rules: {exc}"
+        if configured is not None:
+            handoff_candidates.append(configured.as_posix())
+
     if not targets:
-        return raw_text, 0, None
-    updated = raw_text
-    multi = len(targets) > 1
-    for span in reversed(targets):
-        updated = _remove_block_span(updated, span, trim_leading_blank=(not multi))
-    return updated, len(targets), None
+        if _verify_legacy_global_plugin_full(raw_text, repo.as_posix(), template, handoff_candidates) is None:
+            return None, "USER-MODIFIED: Antigravity rules do not match an official legacy file"
+        return "", None
+
+    target = targets[0]
+    verification = _verify_managed_span(
+        target,
+        raw_text,
+        expected_scopes={"global"},
+        current_repo_posix=repo.as_posix(),
+        current_template_text=template,
+        handoff_candidates=handoff_candidates,
+    )
+    if not verification.ok:
+        return None, f"USER-MODIFIED: {verification.detail}"
+    return _remove_block_span(raw_text, target), None
 
 
 def _prune_empty_dirs(start_dir: Path, stop_at: Path) -> None:
@@ -1380,10 +1431,6 @@ def _is_official_antigravity_manifest(manifest_text: str) -> bool:
     return isinstance(data, dict) and data == _official_antigravity_manifest_dict()
 
 
-def _has_full_marker_line(text: str) -> bool:
-    return any(FULL_MARKER_LINE_RE.match(ln.rstrip("\r\n")) for ln in text.splitlines())
-
-
 def _inspect_antigravity_plugin(
     plugin_dir: Path,
     rules_text: str | None,
@@ -1408,9 +1455,12 @@ def _inspect_antigravity_plugin(
 
     if rules_text is not None:
         spans, err = _parse_managed_blocks(rules_text)
-        rules_managed = _has_full_marker_line(rules_text) or (err is None and any(s.is_global for s in spans))
-        if not rules_managed:
+        if err is not None:
             return "UNMANAGED_CONFLICT"
+        if not any(s.is_global for s in spans):
+            markers, _ = _find_standalone_full_markers(rules_text)
+            if len(markers) != 1 or markers[0][1] != "global" or not markers[0][3]:
+                return "UNMANAGED_CONFLICT"
         if manifest_text is not None and not _is_official_antigravity_manifest(manifest_text):
             return "UNMANAGED_CONFLICT"
         return "MANAGED"
@@ -2086,6 +2136,34 @@ def _detect_installed_global_tools(home_resolved: Path) -> list[str]:
     return installed
 
 
+def _serialize_config_write(operation):
+    """Serialize cooperating writers for one home before discovery, preflight and mutation."""
+    params = signature(operation)
+
+    @wraps(operation)
+    def run(*args, **kwargs):
+        bound = params.bind(*args, **kwargs).arguments
+        if bound.get("dry_run"):
+            return operation(*args, **kwargs)
+        home = (bound.get("home_dir") or Path.home()).resolve()
+        if not home.is_dir():
+            raise FileNotFoundError(f"Home directory does not exist: {home}")
+        # Do not create bookkeeping in an empty home for a no-op install.
+        if operation is _setup_global_locked and not (bound.get("handoff_dir") or bound.get("clear_handoff_dir")):
+            selected, skips = _detect_global_tools(home, bound.get("tools"), for_remove=False)
+            if not selected:
+                actions = bound.get("actions_out")
+                if actions is None:
+                    return skips, []
+                actions.extend(skips)
+                return actions, []
+        with _acquire_target_locks(home, [home / LOCK_REL_DIR / "config-writer"]):
+            return operation(*args, **kwargs)
+
+    return run
+
+
+@_serialize_config_write
 def configure_handoff_standalone(
     source_root: Path,
     home_dir: Path,
@@ -2127,7 +2205,7 @@ def configure_handoff_standalone(
     synced_specs: list[GlobalToolSpec] = []
     if installed_tools:
         prev_candidates = [previous_handoff.as_posix()] if previous_handoff is not None else []
-        _, synced_specs = setup_global(
+        _, synced_specs = _setup_global_locked(
             src,
             home_resolved,
             tools=installed_tools,
@@ -2142,7 +2220,7 @@ def configure_handoff_standalone(
     return actions, validated_handoff, synced_specs
 
 
-def setup_global(
+def _setup_global_locked(
     source_root: Path,
     home_dir: Path,
     *,
@@ -2394,6 +2472,10 @@ def setup_global(
     return actions, selected_specs
 
 
+setup_global = _serialize_config_write(_setup_global_locked)
+
+
+@_serialize_config_write
 def remove_global(
     home_dir: Path,
     *,
@@ -2443,6 +2525,16 @@ def remove_global(
                 )
                 continue
 
+            # Verify before removing any part of the plugin, including its manifest and retired skill.
+            cleaned = None
+            if rules_text is not None:
+                cleaned, warning = _strip_verified_global_rules(rules_text, home_resolved, is_plugin=True)
+                if cleaned is None:
+                    actions.append(
+                        Action("SKIP", str(rules_dst), f"Skipped Antigravity plugin to protect user content: {warning}")
+                    )
+                    continue
+
             removed_paths: set[str] = set()
             removed_raw_paths: list[Path] = []
             if skill_dst is not None:
@@ -2455,13 +2547,8 @@ def remove_global(
                     removed_raw_paths.append(skill_dst)
 
             if ownership == "MANAGED":
-                if rules_text is not None:
-                    cleaned, removed_count, parse_err = _strip_managed_block(rules_text, require_global_scope=True)
-                    if parse_err is not None:
-                        actions.append(
-                            Action("SKIP", str(rules_dst), f"Skipped Antigravity global rules to protect user content: {parse_err}")
-                        )
-                    elif removed_count > 0 and cleaned != "":
+                if cleaned is not None:
+                    if cleaned != "":
                         if not dry_run:
                             _atomic_write_bytes(rules_dst, cleaned.encode("utf-8"))
                         actions.append(
@@ -2519,12 +2606,12 @@ def remove_global(
         if rules_text is None:
             actions.append(Action("SKIP", str(rules_dst), f"No {spec.display_name} global rule file present"))
         else:
-            cleaned, removed_count, parse_err = _strip_managed_block(rules_text, require_global_scope=True)
-            if parse_err is not None:
+            cleaned, warning = _strip_verified_global_rules(rules_text, home_resolved, is_plugin=False)
+            if warning is not None:
                 actions.append(
-                    Action("SKIP", str(rules_dst), f"Skipped {spec.display_name} global rules to protect user content: {parse_err}")
+                    Action("SKIP", str(rules_dst), f"Skipped {spec.display_name} global rules to protect user content: {warning}")
                 )
-            elif removed_count == 0:
+            elif cleaned is None:
                 actions.append(
                     Action(
                         "SKIP",
@@ -2545,12 +2632,11 @@ def remove_global(
             else:
                 if not dry_run:
                     _atomic_write_bytes(rules_dst, cleaned.encode("utf-8"))
-                suffix = f" ({removed_count} blocks)" if removed_count > 1 else ""
                 actions.append(
                     Action(
                         "UPDATE",
                         str(rules_dst),
-                        f"Removed managed {REPO_NAME} block{suffix} from {spec.display_name} global rules (preserved all user content)",
+                        f"Removed managed {REPO_NAME} block from {spec.display_name} global rules (preserved all user content)",
                     )
                 )
 
@@ -2611,8 +2697,10 @@ def format_global_hints(
     ]
     if conflict_skips:
         hints.append(
-            f"[GLOBAL-WARN] 有 {len(conflict_skips)} 处检测到未托管冲突或损坏标记，已保护原文件未修改；请据实告知用户以上 [SKIP] 原因，勿宣称全部已生效。"
+            f"[GLOBAL-WARN] 有 {len(conflict_skips)} 处自改、冲突或标记异常，已保留原文件。请向用户说明以上 [SKIP] 原因。"
         )
+        if is_remove:
+            return hints
 
     if is_remove:
         if dry_run:
@@ -2734,7 +2822,7 @@ def format_global_overlap_hints(home_dir: Path) -> list[str]:
     return [
         f"[GLOBAL-OVERLAP] 本机已为 {names} 装了全局 {REPO_NAME} 底线；这些工具若同时读取项目 AGENTS.md，"
         "托管规则会重复加载、白占上下文。个人项目只靠全局即可，可放弃本次项目接入；"
-        "多人协作仓需要项目内规则时保留，不想提交可加 --exclude-local-git。"
+        "多人协作仓需要共享项目规则时再保留项目接入。"
     ]
 
 
@@ -3165,6 +3253,7 @@ def _build_update_plan(
     return UpdatePlan(tuple(targets), digest, status), visible_actions
 
 
+@_serialize_config_write
 def update_managed(
     source_root: Path,
     home_dir: Path,
@@ -3271,6 +3360,32 @@ def format_update_hints(result: UpdateResult, *, dry_run: bool, confirm_delete: 
     return hints
 
 
+def _local_exclude_status(repo_root: Path) -> str:
+    """Check the index and effective ignore rules before writing the project's AGENTS.md."""
+    tracked = run_git(repo_root, ["ls-files", "--cached", "-z", "--", ":(icase)AGENTS.md"], text=False)
+    if tracked.returncode != 0 or tracked.stderr:
+        raise GitCommandError("Could not verify whether Git tracks AGENTS.md")
+    # Git pathspecs are case-sensitive even on filesystems where agents.md is the same file.
+    rules = repo_root / "AGENTS.md"
+    for name in tracked.stdout.split(b"\0"):
+        if name:
+            indexed = repo_root / os.fsdecode(name)
+            if indexed == rules or (indexed.is_file() and rules.is_file() and indexed.samefile(rules)):
+                return "TRACKED"
+
+    match = run_git(repo_root, ["check-ignore", "-v", "-z", "--stdin"], text=False, input_bytes=b"AGENTS.md\0")
+    if match.returncode == 1 and not match.stdout and not match.stderr:
+        return "NEEDS-ENTRY"
+    # Verbose output also lists negated patterns. A root .gitignore outranks info/exclude.
+    fields = match.stdout.split(b"\0")
+    if match.returncode != 0 or match.stderr or len(fields) != 5 or fields[3:] != [b"AGENTS.md", b""]:
+        raise GitCommandError("Could not verify Git ignore rules for AGENTS.md")
+    if not fields[2].startswith(b"!"):
+        return "IGNORED"
+    return "REINCLUDED" if fields[0] == b".gitignore" else "NEEDS-ENTRY"
+
+
+@_serialize_config_write
 def setup_project(
     source_root: Path,
     target_root: Path,
@@ -3329,6 +3444,10 @@ def setup_project(
     )
 
     agents_existed_before = agents_dst.is_file()
+    exclude_status = None
+    if exclude_local_git and is_repo_root and git_probe.info_exclude is not None:
+        _validate_rel_path(git_probe.info_exclude.parent.parent, Path("info/exclude"), boundary_label="Git")
+        exclude_status = _local_exclude_status(dst)
 
     # 1. AGENTS.md (create if missing; update verified managed block / legacy full; append when unmarked)
     agents_src = src / TEMPLATE_REL_PATH
@@ -3336,7 +3455,13 @@ def setup_project(
         raise FileNotFoundError(f"Source AGENTS.md template not found: {agents_src}")
     template_text = agents_src.read_text(encoding="utf-8")
 
-    if not agents_existed_before:
+    if exclude_status in ("TRACKED", "REINCLUDED"):
+        reason = "already tracked by Git" if exclude_status == "TRACKED" else "explicitly included by .gitignore"
+        actions.append(Action(
+            "SKIP", str(agents_dst),
+            f"AGENTS.md is {reason}. Local info/exclude cannot hide it. Left AGENTS.md and info/exclude unchanged.",
+        ))
+    elif not agents_existed_before:
         new_content = build_full_agents_content(template_text, source_ref, date_str)
         if not dry_run:
             _atomic_write_bytes(agents_dst, new_content.encode("utf-8"))
@@ -3398,6 +3523,8 @@ def setup_project(
                 )
             else:
                 actions.append(Action("SKIP", str(agents_dst), detail))
+                if code != "UP-TO-DATE" and exclude_status == "NEEDS-ENTRY":
+                    exclude_status = "PROTECTED"
 
     # 2. Retired human-sync-gate skill: report only; project copies are removed manually.
     try:
@@ -3437,31 +3564,16 @@ def setup_project(
                     f"Target is a subdirectory of parent Git repo ({git_probe.repo_root}); skipped modifying parent repo info/exclude",
                 )
             )
-        else:
+        elif exclude_status == "IGNORED":
+            actions.append(Action("SKIP", str(git_probe.info_exclude), "Git already ignores the root AGENTS.md"))
+        elif exclude_status == "NEEDS-ENTRY":
             exclude_file = git_probe.info_exclude
-            desired_entries = [] if agents_existed_before else ["AGENTS.md"]
-
             existing_bytes = exclude_file.read_bytes() if exclude_file.is_file() else b""
-            existing_text = existing_bytes.decode("utf-8", errors="replace")
-            existing_lines = {ln.strip() for ln in existing_text.splitlines()}
-            missing = [entry for entry in desired_entries if entry not in existing_lines]
-
-            if not missing:
-                actions.append(Action("SKIP", str(exclude_file), "Local git exclude entries already present"))
-            else:
-                header = f"# {REPO_NAME} local setup ({date_str})"
-                addition = "\n".join([header, *missing]) + "\n"
-                sep = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
-                new_text = f"{existing_text}{sep}{addition}"
-                if not dry_run:
-                    _atomic_write_bytes(exclude_file, new_text.encode("utf-8"))
-                actions.append(
-                    Action(
-                        "APPEND",
-                        str(exclude_file),
-                        f"Added local-only git exclude entries ({', '.join(missing)}) without touching .gitignore",
-                    )
-                )
+            sep = b"\n" if existing_bytes and not existing_bytes.endswith(b"\n") else b""
+            addition = f"# {REPO_NAME} local setup ({date_str})\n/AGENTS.md\n".encode("ascii")
+            if not dry_run:
+                _atomic_write_bytes(exclude_file, existing_bytes + sep + addition)
+            actions.append(Action("APPEND", str(exclude_file), "Locally exclude the entire untracked /AGENTS.md"))
 
     if has_handoff_mutation and effective_home is not None:
         actions.extend(
@@ -3486,8 +3598,8 @@ def format_env_hints(dst: Path, git_probe: GitProbeResult, exclude_local_git: bo
             )
         elif not exclude_local_git:
             hints.append(
-                "[VCS=OK] Tip: 若目标项目是多人协作 Git 仓且不想把本地 AI 配置提交到远端，可附加 --exclude-local-git"
-                "（仅写入本机 info/exclude，绝不改动团队 .gitignore）。"
+                "[VCS=OK] 根目录 AGENTS.md 未被 Git 跟踪时，可用 --exclude-local-git 在本机忽略整个文件。"
+                "已跟踪的团队文件无法本机排除，仅个人使用建议选全局配置。"
             )
     elif git_probe.status == "NOT_A_REPO":
         hints.append(
@@ -3540,7 +3652,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--expect-plan",
         default=None,
-        help="With --update: 64-hex [PLAN-DIGEST] from --update --dry-run; aborts whole batch with zero writes if any target changed",
+        help="Required to apply --update: 64-hex [PLAN-DIGEST] from --update --dry-run; aborts whole batch with zero writes if any target changed",
     )
     parser.add_argument(
         "--confirm-delete",
@@ -3557,7 +3669,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--exclude-local-git",
         action="store_true",
-        help="Add local-only ignore rules into target Git info/exclude (project-local mode only; never modifies shared .gitignore)",
+        help="Locally ignore the entire untracked /AGENTS.md via info/exclude. Skip project rules if already tracked or explicitly included by .gitignore",
     )
     handoff_group = parser.add_mutually_exclusive_group()
     handoff_group.add_argument(
@@ -3597,8 +3709,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.exclude_local_git or has_handoff_action:
             print("[ERROR] --update cannot be combined with --exclude-local-git, --handoff-dir, or --clear-handoff-dir.", file=sys.stderr)
             return 2
-        if args.confirm_delete and not args.expect_plan:
-            print("[ERROR] --confirm-delete requires --expect-plan <digest> from a prior --update --dry-run.", file=sys.stderr)
+        if not args.dry_run and not args.expect_plan:
+            print("[ERROR] --update requires --expect-plan <digest> from a prior --update --dry-run.", file=sys.stderr)
             return 2
         if args.dry_run and (args.expect_plan is not None or args.confirm_delete):
             print("[ERROR] --dry-run cannot be combined with --expect-plan or --confirm-delete.", file=sys.stderr)
@@ -3737,14 +3849,16 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             handoff_dir=args.handoff_dir,
             clear_handoff_dir=args.clear_handoff_dir,
-            home_dir=home_dir if has_handoff_action else None,
+            home_dir=home_dir,
         )
-    except (ValueError, FileNotFoundError, OSError) as exc:
+    except (ValueError, FileNotFoundError, OSError, GitCommandError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
     for act in actions:
         print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
+    if not args.portable and not args.exclude_local_git and any(a.op in ("CREATE", "APPEND", "UPDATE") for a in actions):
+        print("[PROJECT-LOCAL] 共享前请核对本机路径。团队分发用 --portable 预览，保留占位符。")
     for hint in format_env_hints(target_root.resolve(), git_probe, args.exclude_local_git):
         print(hint)
     for hint in format_global_overlap_hints(home_dir):

@@ -21,7 +21,7 @@
 
 所以，能稳定检验的条件交给脚本和测试。需要判断的地方，写清目标、权限和验证方法，给 AI 留出质疑方案和发现遗漏的空间。多模型规范在联调时读懂适用章节，历史稿按缺口补读。
 
-脚本也有管不到的地方。比如 `safe_diff.py` 能把看改动的输出压在 12 KB 以内，前提是 AI 去调用它；AI 要是绕开它直接跑 `git diff`，脚本就管不着了。想在执行前直接拦下来，可以在支持的客户端另外开启 Hook，配置见 [scripts/README.md](scripts/README.md)。
+`safe_diff.py` 默认每次输出最多 12 KB，证据不够可以按文件补看或调高预算。AI 如果直接跑全量 `git diff`，脚本就管不着了。想在执行前直接拦下来，可以在支持的客户端另外开启 Hook，配置见 [scripts/README.md](scripts/README.md)。
 
 企业级后端长周期研发可叠加姐妹仓 `fl-ai-business`。
 
@@ -33,7 +33,7 @@
 | :--- | :--- | :--- |
 | [templates/AGENTS.md](templates/AGENTS.md) | 能力与成本权衡原则、6 条常驻规则 | Git 边界、实跑举证、改动克制、动手前复述与不可逆先确认、预算看改动、项目命令入口 |
 | [multi-agent.md](multi-agent.md) | 评审 4 原则 + 可选接力流程 | 上半部分 4 条原则可直接用于跨模型或单工具子代理复审；下半部分按需取用 |
-| [scripts/safe_diff.py](scripts/safe_diff.py) | 跨目录只读 12 KB 看改动守卫 | 零依赖纯标准库，不碰 Git 暂存区，支持 `--stat` 与大文件分段钻取 |
+| [scripts/safe_diff.py](scripts/safe_diff.py) | 只读查看改动 | 报告正文覆盖范围，大改动给出抽样和补看入口 |
 | [scripts/handoff.py](scripts/handoff.py) | 可选跨模型仓外交接助手 | 零依赖纯标准库，不读交接目录上层，支持按仓匹配最新任务与顺延递增编号 |
 | [scripts/guard_diff_hook.py](scripts/guard_diff_hook.py) | 可选裸 `git diff` 硬拦截 Hook | 单文件适配多客户端，需手动注册与解绑 |
 | [scripts/setup_project.py](scripts/setup_project.py) | 项目级接入、全局装卸与无损一键更新 | 指纹校验只动托管区、绝不覆盖自改与回填已删块，支持 `--update --expect-plan` 锁内整批验签与 `--remove-global` 卸载 |
@@ -42,10 +42,12 @@
 
 ## 快速上手
 
+**经常修改本仓或启用了 Hook 时，建议固定运行版本。** 用[发布脚本](scripts/README.md#固定运行版本开发仓中的-stablepy)把验收过的提交导出到仓外。让全局规则和 Hook 指向同一版本，就能在开发仓切换分支、试改脚本而不影响日常项目。导出不会自动切换客户端。以下命令在选定的运行目录中执行。
+
 macOS / Linux 若无 `python` 命令，替换为 `python3` 即可。完整参数与可选 Hook 配置/解绑见 [scripts/README.md](scripts/README.md)；让 AI 自动配置见 [AI_SETUP.md](AI_SETUP.md)。
 
 ```bash
-# 1. 项目级接入：先预览，确认后去掉 --dry-run
+# 1. 项目级接入。团队共享时以下两条都加 --portable，避免写入本机路径
 python -X utf8 scripts/setup_project.py --target /path/to/your-project --dry-run
 python -X utf8 scripts/setup_project.py --target /path/to/your-project
 
@@ -62,7 +64,7 @@ python -X utf8 scripts/setup_project.py --update --expect-plan <PLAN-DIGEST>
 python -X utf8 scripts/setup_project.py --update --target /path/to/your-project --dry-run
 python -X utf8 scripts/setup_project.py --update --target /path/to/your-project --expect-plan <PLAN-DIGEST>
 
-# 4. 只读查看任意仓库改动，封顶 12 KB
+# 4. 只读查看任意仓库改动，默认 12 KB
 python -X utf8 scripts/safe_diff.py --repo /path/to/any-repo
 
 # 5. 可选：补配 / 修改 / 取消本机交接目录
@@ -91,6 +93,8 @@ fl-ai-universal/
 │   └── AGENTS.md                      # 分发模板：能力与成本权衡和 6 条通用规则
 └── scripts/
     ├── README.md                      # 脚本参数速查、已知边界与 Hook 接入/卸载
+    ├── stable.py                      # 从本地提交发布或校验独立副本（仅开发仓）
+    ├── test_stable.py                 # 发布、切换、回退测试（仅开发仓）
     ├── setup_project.py               # 项目级接入与全局装卸脚本
     ├── test_setup_project.py          # setup_project.py 单元测试
     ├── safe_diff.py                   # 跨 Git / 非 Git 目录 12 KB 只读预算守卫

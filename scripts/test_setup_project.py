@@ -108,7 +108,59 @@ def _create_dir_link(link_path: Path, target_path: Path) -> bool:
     return False
 
 
+def setUpModule() -> None:
+    # Even a project-only install takes a per-home writer lock. Isolate subprocesses too.
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    env = mock.patch.dict(os.environ, HOME=home.name, USERPROFILE=home.name)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+
+
 class SetupProjectTest(unittest.TestCase):
+    def test_config_writers_share_one_gate_and_previews_never_acquire_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home, project = base / "home", base / "repo"
+            project.mkdir()
+            (home / ".codex").mkdir(parents=True)
+            with mock.patch.object(sp, "_acquire_target_locks", wraps=sp._acquire_target_locks) as lock:
+                operations = (
+                    (sp.setup_global, (REPO_ROOT, home), {}),
+                    (sp.setup_project, (REPO_ROOT, project), {"home_dir": home}),
+                    (sp.configure_handoff_standalone, (REPO_ROOT, home), {"handoff_dir": "default"}),
+                    (sp.update_managed, (REPO_ROOT, home), {"target_root": project}),
+                    (sp.remove_global, (home,), {}),
+                )
+                for op, args, kw in operations:
+                    with self.subTest(operation=op.__name__):
+                        lock.reset_mock()
+                        op(*args, **kw, dry_run=True)
+                        lock.assert_not_called()
+                        op(*args, **kw)
+                        self.assertEqual((home, [home / sp.LOCK_REL_DIR / "config-writer"]),
+                                         lock.call_args_list[0].args)
+                        self.assertEqual(2 if op == sp.update_managed else 1, lock.call_count)
+
+    def test_team_full_and_append_are_portable_and_have_a_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            for variant in ("full", "append"):
+                project = base / variant
+                project.mkdir()
+                rules = project / "AGENTS.md"
+                if variant == "append":
+                    rules.write_bytes(b"Team rules\n")
+                sp.setup_project(REPO_ROOT, project, portable=True, home_dir=base)
+                body = rules.read_text(encoding="utf-8")
+                self.assertNotIn(REPO_ROOT.as_posix(), body)
+                for token in ("mode: portable", "占位符", "<fl-ai-universal>/scripts/safe_diff.py",
+                              "git status --short", "暂存", "盲读大文件"):
+                    self.assertIn(token, body)
+                self.assertEqual("UP-TO-DATE", sp.update_managed(
+                    REPO_ROOT, base, include_global=False, target_root=project, dry_run=True
+                ).status)
+
     def test_default_install_only_agents_and_retired_flags_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "fresh"
@@ -269,6 +321,73 @@ class SetupProjectTest(unittest.TestCase):
             acts, _ = sp.setup_project(REPO_ROOT, target, stamp="2026-12-10")
             self.assertEqual(["CREATE", "RETIRED-FOUND"], [a.op for a in acts])
             self.assertEqual(PREVIOUS_SKILL_LF, skill.read_bytes())
+
+    def test_local_exclude_after_install_preserves_bytes_and_only_ignores_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _init_git_repo(repo)
+            exclude = repo / ".git/info/exclude"
+            original = "我的日志.log\r\n*.bak".encode("gbk")
+            exclude.write_bytes(original)
+            sp.setup_project(REPO_ROOT, repo)
+            (repo / "module").mkdir()
+            (repo / "module/AGENTS.md").write_bytes(b"module rules")
+
+            preview, _ = sp.setup_project(REPO_ROOT, repo, exclude_local_git=True, dry_run=True)
+            self.assertEqual("APPEND", preview[-1].op)
+            self.assertEqual(original, exclude.read_bytes())
+            actions, _ = sp.setup_project(REPO_ROOT, repo, exclude_local_git=True)
+            self.assertEqual(preview, actions)
+            installed = exclude.read_bytes()
+            self.assertTrue(installed.startswith(original + b"\n"))
+            self.assertTrue(installed.endswith(b"\n/AGENTS.md\n"))
+            self.assertEqual("AGENTS.md\n", _git(repo, "check-ignore", "--", "AGENTS.md").stdout)
+            self.assertEqual("?? module/AGENTS.md\n", _git(repo, "status", "--short", "-uall").stdout)
+            again, _ = sp.setup_project(REPO_ROOT, repo, exclude_local_git=True)
+            self.assertEqual("SKIP", again[-1].op)
+            self.assertIn("already ignores", again[-1].detail)
+            self.assertEqual(installed, exclude.read_bytes())
+
+    def test_local_exclude_does_not_modify_tracked_or_explicitly_included_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _init_git_repo(repo)
+            exclude = repo / ".git/info/exclude"
+            original = exclude.read_bytes()
+            rules = repo / "AGENTS.md"
+            team = b"# Team rules\r\n"
+            rules.write_bytes(team)
+            (repo / ".gitignore").write_bytes(b"!/AGENTS.md\n")
+            for reason in ("explicitly included", "already tracked"):
+                if reason == "already tracked":
+                    _git(repo, "add", "--", "AGENTS.md")
+                for preview in (True, False):
+                    with self.subTest(reason=reason, preview=preview):
+                        acts, _ = sp.setup_project(REPO_ROOT, repo, exclude_local_git=True, dry_run=preview)
+                        self.assertEqual(["SKIP"], [a.op for a in acts])
+                        self.assertIn(reason, acts[0].detail)
+                        self.assertEqual(team, rules.read_bytes())
+                        self.assertEqual(original, exclude.read_bytes())
+            # The ordinary project install remains available without the local-only option.
+            acts, _ = sp.setup_project(REPO_ROOT, repo)
+            self.assertEqual("APPEND", acts[0].op)
+            self.assertTrue(rules.read_bytes().startswith(team))
+
+    def test_local_exclude_recognizes_tracked_case_alias_on_insensitive_filesystems(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _init_git_repo(repo)
+            lower = repo / "agents.md"
+            lower.write_bytes(b"team rules")
+            _git(repo, "add", "--", "agents.md")
+            aliases_root = (repo / "AGENTS.md").is_file()
+            acts, _ = sp.setup_project(REPO_ROOT, repo, exclude_local_git=True)
+            if aliases_root:
+                self.assertEqual(["SKIP"], [a.op for a in acts])
+                self.assertIn("already tracked", acts[0].detail)
+            else:
+                self.assertEqual(["CREATE", "APPEND"], [a.op for a in acts])
+            self.assertEqual(b"team rules", lower.read_bytes())
 
     def test_worktree_parent_subdir_and_broken_repo_subdir_exclude_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -630,7 +749,7 @@ class SetupProjectTest(unittest.TestCase):
             self.assertEqual(["UPDATE"], [a.op for a in acts_un])
             self.assertEqual(inline_bytes, codex_agents.read_bytes())
 
-            # 3. Multiple complete global blocks are all removed in one --remove-global while preserving user middle & project-scoped block.
+            # 3. Paired markers alone do not establish ownership. Keep ambiguous files byte-for-byte.
             dup_bytes = (
                 "<!-- fl-ai-universal:start | scope: global | source: fl-ai-universal | date: 2025-01-01 -->\n"
                 "old block 1\n"
@@ -644,13 +763,109 @@ class SetupProjectTest(unittest.TestCase):
                 "<!-- fl-ai-universal:end -->\n"
             ).encode("utf-8")
             codex_agents.write_bytes(dup_bytes)
-            acts_rm_dup, _ = sp.remove_global(fake_home, tools=["codex"])
-            self.assertEqual(["UPDATE"], [a.op for a in acts_rm_dup])
-            after_dup = codex_agents.read_text(encoding="utf-8")
-            self.assertNotIn("old block 1", after_dup)
-            self.assertNotIn("old block 2", after_dup)
-            self.assertIn("# User Middle\nKeep me.", after_dup)
-            self.assertIn("project-scoped reference block", after_dup)
+            for dry in (True, False):
+                acts_rm_dup, _ = sp.remove_global(fake_home, tools=["codex"], dry_run=dry)
+                self.assertEqual(["SKIP"], [a.op for a in acts_rm_dup])
+                self.assertIn("MULTI-BLOCK", acts_rm_dup[0].detail)
+                self.assertEqual(dup_bytes, codex_agents.read_bytes())
+
+            # With a single verified global block, the middle text and project-scoped block still survive.
+            outside = dup_bytes[dup_bytes.index(b"# User Middle") : dup_bytes.rindex(b"<!-- fl-ai-universal:start")]
+            codex_agents.write_bytes(outside)
+            sp.setup_global(REPO_ROOT, fake_home, tools=["codex"])
+            acts_rm, _ = sp.remove_global(fake_home, tools=["codex"])
+            self.assertEqual(["UPDATE"], [a.op for a in acts_rm])
+            self.assertEqual(outside, codex_agents.read_bytes())
+
+    def test_uninstall_protects_modified_and_ambiguous_global_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            for tool in ("codex", "claude", "gemini"):
+                (home / sp.GLOBAL_TOOL_SPECS[tool].detect_rel_dir).mkdir()
+            template = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+            block = sp.build_global_managed_block(template, REPO_ROOT.as_posix(), "2026-12-15")
+            cases = [
+                ("codex", block.replace("实跑举证", "我的验证规范"), "USER-MODIFIED"),
+                ("claude", block.replace("sha256:", "note: custom | sha256:"), "USER-MODIFIED"),
+                ("gemini", block + "\n\n" + block, "MULTI-BLOCK"),
+            ]
+            for tool, content, code in cases:
+                with self.subTest(tool=tool):
+                    rules = home / sp.GLOBAL_TOOL_SPECS[tool].rules_rel_path
+                    original = (content + "\n").encode("utf-8")
+                    rules.write_bytes(original)
+                    for dry in (True, False):
+                        acts, specs = sp.remove_global(home, tools=[tool], dry_run=dry)
+                        self.assertEqual(["SKIP"], [a.op for a in acts])
+                        self.assertIn(code, acts[0].detail)
+                        self.assertEqual(original, rules.read_bytes())
+                        hints = sp.format_global_hints(specs, is_remove=True, dry_run=dry, actions=acts)
+                        self.assertTrue(any("[GLOBAL-WARN]" in h for h in hints))
+                        self.assertFalse(any("干净卸载" in h or "已完成全局卸载" in h for h in hints))
+
+    def test_uninstall_requires_exact_legacy_global_block_or_plugin_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            (home / ".codex").mkdir()
+            (home / ".gemini" / "config").mkdir(parents=True)
+            sp.setup_global(REPO_ROOT, home, tools=["antigravity"])
+            plugin = home / sp.ANTIGRAVITY_PLUGIN_REL_DIR
+            rules = plugin / "rules" / "AGENTS.md"
+            manifest = plugin / "plugin.json"
+            manifest_bytes = manifest.read_bytes()
+            skill = plugin / "skills" / "human-sync-gate" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_bytes(PREVIOUS_SKILL_LF)
+            shared = home / ".codex" / "AGENTS.md"
+            modern = rules.read_text(encoding="utf-8")
+            template = next(t for v, _, _, _, t in sp.HISTORICAL_TEMPLATES if v == "501c7f0")
+            shared_block = sp._render_legacy_global_block(
+                template, REPO_ROOT.as_posix(), "2026-12-17", handoff_dir=None, handoff_style="aad18f0"
+            )
+            legacy = sp._render_legacy_global_plugin_full(
+                template, "<fl-ai-universal>", "2026-12-17", handoff_dir=None, handoff_style="aad18f0"
+            )
+            marker = legacy.splitlines()[-1]
+            edited = shared_block.replace("<!-- fl-ai-universal:end -->", "Keep this!\n<!-- fl-ai-universal:end -->")
+            shared.write_bytes(edited.encode("utf-8"))
+            for content in (
+                modern.replace("实跑举证", "我的验证规范"),
+                modern + marker + "\n",
+                legacy + "\n# My own notes\n",
+                f"# Tutorial\n~~~md\n{marker}\n~~~\n",
+                f"# Custom plugin\n{marker}\n",
+            ):
+                with self.subTest(content=content[:28]):
+                    original = content.encode("utf-8")
+                    rules.write_bytes(original)
+                    for dry in (True, False):
+                        acts, _ = sp.remove_global(home, dry_run=dry)
+                        self.assertEqual(["SKIP", "SKIP"], [a.op for a in acts])
+                        self.assertEqual(edited.encode("utf-8"), shared.read_bytes())
+                        self.assertEqual(original, rules.read_bytes())
+                        self.assertEqual(manifest_bytes, manifest.read_bytes())
+                        self.assertEqual(PREVIOUS_SKILL_LF, skill.read_bytes())
+
+            # A verified block does not grant ownership of a different plugin's manifest or skill.
+            rules.write_bytes(modern.encode("utf-8"))
+            custom_manifest = b'{"name":"fl-ai-universal","author":"local"}'
+            manifest.write_bytes(custom_manifest)
+            for dry in (True, False):
+                acts, _ = sp.remove_global(home, tools=["antigravity"], dry_run=dry)
+                self.assertEqual(["SKIP"], [a.op for a in acts])
+                self.assertEqual(modern.encode("utf-8"), rules.read_bytes())
+                self.assertEqual(custom_manifest, manifest.read_bytes())
+                self.assertEqual(PREVIOUS_SKILL_LF, skill.read_bytes())
+
+            manifest.write_bytes(manifest_bytes)
+            shared.write_bytes(("# Mine\r\n\r\n" + shared_block + "\n").encode("utf-8"))
+            rules.write_bytes(("\ufeff" + legacy.replace("\n", "\r\n")).encode("utf-8"))
+            preview, _ = sp.remove_global(home, dry_run=True)
+            self.assertTrue(rules.is_file())
+            applied, _ = sp.remove_global(home)
+            self.assertEqual(preview, applied)
+            self.assertFalse(plugin.exists())
+            self.assertEqual(b"# Mine\r\n", shared.read_bytes())
 
     def test_global_antigravity_ownership_retired_skill_and_empty_subdir_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1411,10 +1626,11 @@ class LosslessUpdateTest(unittest.TestCase):
                 (src_v2 / "templates" / "AGENTS.md").read_text(encoding="utf-8"), encoding="utf-8"
             )
 
-            # 1. Preview across 3 targets (Codex, Claude, Project); dry-run creates NO locks dir.
+            # Installation already took the writer lock. Preview must not create any further locks.
+            lock_files = set((home / sp.LOCK_REL_DIR).iterdir())
             dry = sp.update_managed(src_v1, home, target_root=proj, dry_run=True, stamp="2026-12-19")
             self.assertEqual("CLEAN", dry.status)
-            self.assertFalse((home / sp.LOCK_REL_DIR).exists(), "--dry-run must not create lock dir")
+            self.assertEqual(lock_files, set((home / sp.LOCK_REL_DIR).iterdir()))
 
             # 2. Modify ONLY the LAST target's outer content (rule 6 in proj/AGENTS.md) before apply -> WHOLE BATCH zero writes!
             codex_before = codex_md.read_bytes()
@@ -1752,6 +1968,7 @@ class LosslessUpdateTest(unittest.TestCase):
 
             # 1. Invalid CLI combinations must exit 2 with zero writes.
             bad_cmds = [
+                ["--update", "--home", str(home)],
                 ["--update", "--force", "--home", str(home)],
                 ["--update", "--portable", "--home", str(home)],
                 ["--update", "--confirm-delete", "--home", str(home)],

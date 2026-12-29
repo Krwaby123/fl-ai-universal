@@ -584,26 +584,29 @@ def _list_numbered_files(task_dir: Path, *, strict: bool = False) -> list[Number
 
 def _read_task_meta(task_dir: Path) -> tuple[bool, str | None, str | None]:
     meta_path = task_dir / TASK_META_FILENAME
+    invalid = f"Cannot verify task ownership from {meta_path}"
     try:
         st = os.stat(meta_path, follow_symlinks=False)
     except FileNotFoundError:
         return False, None, None
-    except OSError:
-        return False, None, None
+    except OSError as exc:
+        raise ValueError(invalid) from exc
     if _is_unsafe_entry_stat(st) is not None or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_META_BYTES:
-        return False, None, None
+        raise ValueError(invalid)
     try:
         data = json.loads(meta_path.read_bytes().decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return False, None, None
-    if not isinstance(data, dict):
-        return False, None, None
-    repo = data.get("repo") if isinstance(data.get("repo"), str) and data["repo"].strip() else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(invalid) from exc
+    if not isinstance(data, dict) or "repo" not in data:
+        raise ValueError(invalid)
+    repo = data["repo"]
+    if repo is not None and (not isinstance(repo, str) or not repo.strip() or "\0" in repo):
+        raise ValueError(invalid)
     created_at = data.get("created_at") if isinstance(data.get("created_at"), str) else None
     return True, repo, created_at
 
 
-def _inspect_task_dir(root_resolved: Path, name: str) -> TaskInfo | None:
+def _inspect_task_dir(root_resolved: Path, name: str, *, exact: bool = False) -> TaskInfo | None:
     """Inspect one direct child of the handoff root; None when missing, unsafe, or not a handoff task."""
     child = root_resolved / name
     try:
@@ -618,8 +621,14 @@ def _inspect_task_dir(root_resolved: Path, name: str) -> TaskInfo | None:
         return None
     if not _is_within_dir(root_resolved, child_resolved) or _norm_path(child_resolved.parent) != _norm_path(root_resolved):
         return None
+    try:
+        has_meta, repo, created_at = _read_task_meta(child_resolved)
+    except ValueError:
+        # A damaged record is not a legacy folder. Isolate it from unrelated task lookups.
+        if exact:
+            raise
+        return None
     files = _list_numbered_files(child_resolved)
-    has_meta, repo, created_at = _read_task_meta(child_resolved)
     if not files and not has_meta:
         # Skip unrelated empty folders that have neither numbered handoff docs nor task metadata.
         return None
@@ -673,10 +682,10 @@ def _locate_task_exact(handoff_root: Path, task_name: str) -> TaskInfo | None:
     )
     if not task_dir.is_dir():
         return None
-    return _inspect_task_dir(handoff_root.resolve(), task_name)
+    return _inspect_task_dir(handoff_root.resolve(), task_name, exact=True)
 
 
-def _select_task(handoff_root: Path, selector: str) -> TaskInfo:
+def _select_task(handoff_root: Path, selector: str, repo_root: Path | None = None) -> TaskInfo:
     """Resolve --task: an exact YYYY-MM-DD-<slug> folder is opened directly; a bare slug
     lists folder names only and reads just the matching candidates."""
     clean = _validate_single_segment(selector, "--task")
@@ -684,11 +693,15 @@ def _select_task(handoff_root: Path, selector: str) -> TaskInfo:
         found = _locate_task_exact(handoff_root, clean)
         if found is None:
             raise ValueError(f"Task '{selector}' not found under handoff root (exact folder lookup).")
+        _require_task_repo(found.repo, repo_root)
         return found
     lowered = clean.lower()
     suffix = f"-{lowered}"
     candidates = _discover_tasks(handoff_root, lambda name: name.lower() == lowered or name.lower().endswith(suffix))
-    return _match_task_selector(candidates, clean)
+    scoped = _repo_candidates(candidates, repo_root)
+    if candidates and not scoped:
+        raise ValueError(f"No task matching '{selector}' belongs to --repo.")
+    return _match_task_selector(scoped, clean)
 
 
 def _match_task_selector(tasks: list[TaskInfo], selector: str) -> TaskInfo:
@@ -711,6 +724,19 @@ def _repo_matches(recorded_repo: str | None, repo_root: Path) -> bool:
     if not recorded_repo:
         return False
     return _norm_path(Path(recorded_repo)) == _norm_path(repo_root)
+
+
+def _require_task_repo(recorded_repo: str | None, repo_root: Path | None) -> None:
+    if repo_root is not None and recorded_repo and not _repo_matches(recorded_repo, repo_root):
+        raise ValueError("--repo does not match the recorded task repository.")
+
+
+def _repo_candidates(tasks: list[TaskInfo], repo_root: Path | None) -> list[TaskInfo]:
+    """Prefer an explicit match, with legacy unrecorded folders as the only fallback."""
+    if repo_root is None:
+        return tasks
+    matched = [t for t in tasks if _repo_matches(t.repo, repo_root)]
+    return matched or [t for t in tasks if t.repo is None]
 
 
 def _review_target(name: str, files: Iterable[NumberedFile]) -> NumberedFile:
@@ -895,22 +921,17 @@ def cmd_latest(args: argparse.Namespace, tool_repo_root: Path) -> int:
     extra_candidates: list[TaskInfo] = []
 
     if args.task:
-        selected = _select_task(res.path, args.task)
+        selected = _select_task(res.path, args.task, repo_root)
         match_mode = "TASK-EXPLICIT"
     elif repo_root is not None:
-        matched = [t for t in tasks if _repo_matches(t.repo, repo_root)]
-        unrecorded = [t for t in tasks if t.repo is None]
-        if matched:
-            selected = matched[0]
-            match_mode = "REPO-EXACT"
-            extra_candidates = matched[1:4]
-        elif unrecorded:
-            selected = unrecorded[0]
-            match_mode = "UNRECORDED-FALLBACK"
-            extra_candidates = unrecorded[1:4]
+        scoped = _repo_candidates(tasks, repo_root)
+        if scoped:
+            selected = scoped[0]
+            match_mode = "REPO-EXACT" if selected.repo else "UNRECORDED-FALLBACK"
+            extra_candidates = scoped[1:4]
         else:
             lines.append(f"[REPO-MATCH=NONE] No handoff task matches repo {repo_root.as_posix()}.")
-            lines.append("[RECENT-OTHER-TASKS] Specify --task <folder> to inspect one, or run `next` to start a new task:")
+            lines.append("[RECENT-OTHER-TASKS] Use the matching --repo to inspect one, or run `next` to start a new task:")
             for t in tasks[:5]:
                 lines.append(f"  - {t.name} | repo={t.repo} | latest={t.files[-1].name if t.files else '(none)'}")
             _emit_capped("\n".join(lines) + "\n", args.max_bytes)
@@ -968,7 +989,7 @@ def cmd_read(args: argparse.Namespace, tool_repo_root: Path) -> int:
         tool_repo_root=tool_repo_root,
         target_repo_root=repo_root,
     )
-    selected = _select_task(res.path, args.task)
+    selected = _select_task(res.path, args.task, repo_root)
     file_name = _validate_single_segment(args.file, "--file")
     target_path = _validate_rel_inside_root(
         selected.path,
@@ -1071,37 +1092,27 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         clean_task = _validate_single_segment(args.task, "--task")
         if DATED_TASK_RE.match(clean_task.lower()):
             task_name = clean_task.lower()
-            existing = _locate_task_exact(res.path, task_name)
-            if stage == "third":
-                # Reject wrong tasks/targets before creating directories, locks or metadata.
-                if existing is None:
-                    raise ValueError("--stage third requires an existing task.")
-                if existing.repo and repo_root and not _repo_matches(existing.repo, repo_root):
-                    raise ValueError("--repo does not match the recorded --target task.")
-                _review_target(args.target, existing.files)
-            if existing is not None:
-                if args.new_task:
-                    raise ValueError(f"Task directory already exists under --new-task: {existing.name}")
-                task_name = existing.name
-                reused_existing = True
         else:
             slug = _normalize_slug(clean_task)
+            task_name = f"{date_str}-{slug}"
             if not args.new_task:
                 suffix = f"-{slug}"
                 candidates = _discover_tasks(res.path, lambda name: name.lower().endswith(suffix))
-                if repo_root is not None:
-                    repo_candidates = [t for t in candidates if _repo_matches(t.repo, repo_root)]
-                    if repo_candidates:
-                        candidates = repo_candidates
-                if candidates:
-                    task_name = candidates[0].name
-                    reused_existing = True
-                else:
-                    task_name = f"{date_str}-{slug}"
-            else:
-                task_name = f"{date_str}-{slug}"
-                if _locate_task_exact(res.path, task_name) is not None:
-                    raise ValueError(f"Task directory already exists under --new-task: {task_name}")
+                scoped = _repo_candidates(candidates, repo_root)
+                if scoped:
+                    task_name = scoped[0].name
+
+        # A generated date + slug may itself collide with another repository's task.
+        existing = _locate_task_exact(res.path, task_name)
+        if existing is not None:
+            _require_task_repo(existing.repo, repo_root)
+            if args.new_task:
+                raise ValueError(f"Task directory already exists under --new-task: {existing.name}")
+            reused_existing = True
+        if stage == "third":
+            if existing is None:
+                raise ValueError("--stage third requires an existing task.")
+            _review_target(args.target, existing.files)
     else:
         if args.new_task:
             raise ValueError("--new-task requires --task <slug>.")
@@ -1136,6 +1147,10 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
     reviewed = None
     later_main = ()
     with contextlib.nullcontext() if args.dry_run else _task_write_lock(task_dir):
+        # Another writer may have taken ownership while we waited for stdin or the lock.
+        if repo_root is not None:
+            _, recorded_repo, _ = _read_task_meta(task_dir)
+            _require_task_repo(recorded_repo, repo_root)
         # The filename includes the model, so O_EXCL alone cannot protect the numeric prefix.
         existing_files = _list_numbered_files(task_dir, strict=True) if task_dir.is_dir() else []
         if stage == "third":
@@ -1165,6 +1180,9 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
                     meta_path, (json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
                 )
             if payload is not None:
+                if reviewed is not None:
+                    # Persist the validated target in the same exclusive write, even if the relay card is lost.
+                    payload = f"受审主稿：{reviewed.name}\n\n".encode("utf-8") + payload
                 _create_file_exclusive(target_file, payload)
                 written_status = "YES"
 
@@ -1187,6 +1205,8 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
         f"[NEXT-FILE] {target_file.as_posix()}",
         f"[CREATED-ROOT={'YES' if created_root else 'NO'}] [CREATED-TASK={'YES' if created_task else 'NO'}] [WRITTEN={written_status}]",
     ]
+    if reviewed is not None:
+        lines.append(f"[REVIEW-TARGET] {reviewed.name}")
     if written_status == "YES" and text is not None:
         # Keep long lines from pushing the relay card past the output limit.
         body = text.replace("\ufeff", "").strip().splitlines()

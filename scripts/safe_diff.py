@@ -162,6 +162,7 @@ class DiskItem:
 @dataclass
 class ScanState:
     partial: bool = False
+    warning: str = ""
     budget: ScanBudget = field(default_factory=lambda: ScanBudget())
 
 
@@ -177,6 +178,7 @@ class ChangeEntry:
     file_size: int | None = None
     line_count: int | None = None
     line_count_capped: bool = False
+    body_truncated: bool = False
     skip_reason: str | None = None
     priority: int = 0
     collapsed_count: int | None = None
@@ -197,7 +199,7 @@ def load_config(repo_root: Path | None) -> Config:
     candidates: list[Path] = [Path.home() / ".ai-tools" / "safe_diff.json"]
     if repo_root is not None:
         candidates.append(repo_root / ".agents" / "safe_diff.json")
-    for path in candidates:
+    for layer, path in enumerate(candidates):
         if not path.is_file():
             continue
         try:
@@ -206,16 +208,12 @@ def load_config(repo_root: Path | None) -> Config:
             continue
         if not isinstance(data, dict):
             continue
-        if isinstance(data.get("max_bytes"), int) and data["max_bytes"] >= 512:
-            cfg.max_bytes = data["max_bytes"]
-        if isinstance(data.get("max_file_lines"), int) and data["max_file_lines"] >= 10:
-            cfg.max_file_lines = data["max_file_lines"]
-        if isinstance(data.get("max_new_bytes"), int) and data["max_new_bytes"] >= 512:
-            cfg.max_new_bytes = data["max_new_bytes"]
-        if isinstance(data.get("large_data_bytes"), int) and data["large_data_bytes"] >= 1024:
-            cfg.large_data_bytes = data["large_data_bytes"]
-        if isinstance(data.get("max_untracked_per_dir"), int) and data["max_untracked_per_dir"] >= 1:
-            cfg.max_untracked_per_dir = data["max_untracked_per_dir"]
+        # Local preferences set the ceiling. A reviewed repository may only lower it.
+        for key, minimum in (("max_bytes", 512), ("max_file_lines", 10), ("max_new_bytes", 512),
+                             ("large_data_bytes", 1024), ("max_untracked_per_dir", 1)):
+            value = data.get(key)
+            if type(value) is int and value >= minimum:
+                setattr(cfg, key, min(value, getattr(cfg, key)) if layer else value)
         extra = data.get("extra_ignore_globs")
         if isinstance(extra, list):
             cfg.extra_ignore_globs.extend(str(x) for x in extra if x)
@@ -223,7 +221,12 @@ def load_config(repo_root: Path | None) -> Config:
 
 
 def run_git(
-    repo_root: Path, args: list[str], *, text: bool = True, timeout: float = 15.0
+    repo_root: Path,
+    args: list[str],
+    *,
+    text: bool = True,
+    timeout: float = 15.0,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a strictly read-only Git command; convert launch/timeout failures to GitCommandError."""
     cmd = [
@@ -238,6 +241,8 @@ def run_git(
         *args,
     ]
     kwargs: dict = {"cwd": str(repo_root), "capture_output": True, "check": False, "timeout": timeout}
+    if input_bytes is not None:
+        kwargs["input"] = input_bytes
     if text:
         kwargs.update(text=True, encoding="utf-8", errors="replace")
     try:
@@ -429,6 +434,7 @@ def _scan_dir(
     no_filter: bool = False,
     emit_skips: bool = True,
     raise_on_root_error: bool = False,
+    defer_collapse: bool = False,
 ) -> None:
     """Shared bounded `os.scandir` walker (NON-GIT listing + untracked-dir expansion)."""
     if depth > budget.max_depth:
@@ -489,7 +495,11 @@ def _scan_dir(
         scan_error = exc
         budget.skipped_unreadable += 1
 
-    if len(files) > cfg.max_untracked_per_dir:
+    if defer_collapse:
+        # Git mode filters ignored paths first, then collapses groups before classifying
+        # individual lockfiles/binaries in enrich_entries, as in the non-Git path below.
+        out.extend(DiskItem(rel_path=rel) for _, rel, _ in files)
+    elif len(files) > cfg.max_untracked_per_dir:
         out.append(
             DiskItem(
                 rel_path=base_rel,
@@ -541,6 +551,7 @@ def _scan_dir(
             no_filter=no_filter,
             emit_skips=emit_skips,
             raise_on_root_error=False,
+            defer_collapse=defer_collapse,
         )
 
 
@@ -549,7 +560,10 @@ def has_git_head(repo_root: Path) -> bool:
 
 
 def normalize_rel_path(path_str: str) -> str:
-    return path_str.replace("\\", "/").lstrip("./")
+    path = path_str.replace(os.sep, "/")
+    while path.startswith("./"):
+        path = path[2:].lstrip("/")
+    return path
 
 
 def format_size(num_bytes: int | None) -> str:
@@ -687,6 +701,7 @@ def expand_untracked_dir(
         ignore_patterns=list(cfg.extra_ignore_globs),
         no_filter=no_filter,
         emit_skips=True,
+        defer_collapse=True,  # Exclude Git-ignored siblings before counting visible files.
     )
 
     entries: list[ChangeEntry] = []
@@ -722,6 +737,31 @@ def expand_untracked_dir(
     return entries
 
 
+def _filter_expanded_untracked(repo_root: Path, entries: list[ChangeEntry]) -> list[ChangeEntry]:
+    """Filter the bounded walker results in one Git query, before any file body is read."""
+    if not entries:
+        return []
+    # Prefix literal filenames with ./ so a leading colon is never pathspec magic.
+    names = {os.fsencode("./" + e.path): e.path for e in entries}
+    res = run_git(
+        repo_root,
+        ["check-ignore", "-z", "--stdin"],
+        text=False,
+        input_bytes=b"\0".join(names) + b"\0",
+    )
+    # Without --verbose Git reports only ignored paths, respecting negated rules.
+    # Warnings (e.g. unreadable ignore files) also mean we cannot trust the result.
+    if res.returncode == 1 and not res.stdout and not res.stderr:
+        return entries
+    if res.returncode != 0 or res.stderr or not res.stdout.endswith(b"\0"):
+        raise GitCommandError(f"git check-ignore failed (exit {res.returncode}); refusing unverified previews")
+    ignored = set(res.stdout[:-1].split(b"\0"))
+    if not ignored.issubset(names):
+        raise GitCommandError("Unexpected git check-ignore output; refusing unverified previews")
+    ignored_paths = {names[key] for key in ignored}
+    return [e for e in entries if e.path not in ignored_paths]
+
+
 def parse_git_status_porcelain_z(
     repo_root: Path,
     cfg: Config,
@@ -732,12 +772,16 @@ def parse_git_status_porcelain_z(
     if res.returncode != 0:
         detail = (res.stderr or b"").decode("utf-8", errors="replace").strip()
         raise GitCommandError(f"git status failed (exit {res.returncode}): {detail}")
+    if res.stderr:
+        scan_state.partial = True
+        scan_state.warning = "[UNVERIFIED] git status issued warnings. Check repository access."
     raw = res.stdout
     if not raw:
         return []
 
     tokens = raw.split(b"\x00")
     entries: list[ChangeEntry] = []
+    expanded: list[ChangeEntry] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -756,7 +800,7 @@ def parse_git_status_porcelain_z(
 
         if xy == "??":
             if path.endswith("/"):
-                entries.extend(
+                expanded.extend(
                     expand_untracked_dir(repo_root, path, cfg, no_filter, scan_state)
                 )
             else:
@@ -765,7 +809,23 @@ def parse_git_status_porcelain_z(
             code = _compact_status_code(xy)
             entries.append(ChangeEntry(path=path, status=code, orig_path=orig_path, xy=xy))
 
-    # Collapse top-level/shared-dir untracked files if many individual files sit in one dir.
+    try:
+        if res.stderr and (expanded or any(e.status == "??" for e in entries)):
+            raise GitCommandError("git status warnings prevent verification of untracked files")
+        visible = _filter_expanded_untracked(repo_root, expanded)
+    except GitCommandError as exc:
+        # Ignore rules could not be verified. Never substitute a raw disk preview.
+        if res.stderr:
+            entries = [e for e in entries if e.status != "??"]
+        if not entries:
+            raise
+        scan_state.partial = True
+        scan_state.warning = f"[UNVERIFIED] {exc}. Unverified untracked paths omitted."
+        visible = []
+    if expanded and not visible:
+        # Git reported an untracked directory, but its contents could not be confirmed.
+        scan_state.partial = True
+    entries.extend(visible)
     return _collapse_grouped_untracked(entries, cfg.max_untracked_per_dir)
 
 
@@ -814,12 +874,9 @@ def _collapse_grouped_untracked(entries: list[ChangeEntry], max_per_dir: int) ->
 
 def collect_numstat(repo_root: Path, base_spec: str | None) -> dict[str, tuple[int | None, int | None, bool]]:
     """Return {path: (added, deleted, is_binary)} from `git diff --numstat -z`."""
-    if base_spec is None:
-        if not has_git_head(repo_root):
-            return {}
-        args = ["diff", "HEAD", "--numstat", "-z", "--ignore-cr-at-eol", "--no-ext-diff", "--no-textconv"]
-    else:
-        args = ["diff", base_spec, "--numstat", "-z", "--ignore-cr-at-eol", "--no-ext-diff", "--no-textconv"]
+    if base_spec is None and not has_git_head(repo_root):
+        return {}
+    args = ["diff", base_spec or "HEAD", "--numstat", "-z", "--no-ext-diff", "--no-textconv"]
 
     res = run_git(repo_root, args, text=False)
     if res.returncode != 0:
@@ -931,23 +988,16 @@ def enrich_entries(
         if e.status == "D":
             if e.skip_reason is None and not include_deleted:
                 e.skip_reason = "DELETED-BODY-SKIPPED"
-        elif e.skip_reason is None and not e.path.endswith("/"):
-            abs_p = repo_root / e.path
-            size, is_bin, line_cnt, capped = inspect_disk_file(abs_p)
-            e.file_size = size
-            if is_bin:
-                e.is_binary = True
-            e.line_count = line_cnt
-            e.line_count_capped = capped
-            if e.is_binary and not no_filter:
+        elif e.skip_reason is None and not no_filter:
+            if e.is_binary:
                 e.skip_reason = "BINARY"
-            elif (
-                not no_filter
-                and Path(e.path).suffix.lower() in LARGE_DATA_EXTS
-                and size is not None
-                and size > cfg.large_data_bytes
-            ):
-                e.skip_reason = f"LARGE-DATA({format_size(size)})"
+            elif Path(e.path).suffix.lower() in LARGE_DATA_EXTS:
+                try:
+                    size = (repo_root / e.path).stat().st_size
+                except OSError:
+                    size = None
+                if size is not None and size > cfg.large_data_bytes:
+                    e.skip_reason = f"LARGE-DATA({format_size(size)})"
 
         enriched.append(e)
 
@@ -956,16 +1006,31 @@ def enrich_entries(
 
 
 def get_tracked_diff(repo_root: Path, rel_path: str, base_spec: str | None) -> str:
-    diff_flags = ["--ignore-cr-at-eol", "-U3", "--no-ext-diff", "--no-textconv"]
-    if base_spec is None:
-        args = ["diff", "HEAD", *diff_flags, "--", rel_path]
-    else:
-        args = ["diff", base_spec, *diff_flags, "--", rel_path]
-    res = run_git(repo_root, args, text=True)
+    # A filename from Git's manifest is a literal, even when it contains brackets or wildcards.
+    args = [
+        "--literal-pathspecs", "diff", base_spec or "HEAD", "-U3", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--", rel_path,
+    ]
+    res = run_git(repo_root, args, text=False)
     if res.returncode != 0:
-        detail = (res.stderr or "").strip()
+        detail = res.stderr.decode("utf-8", errors="replace").strip()
         raise GitCommandError(f"git diff failed (exit {res.returncode}): {detail}")
-    return res.stdout
+    return res.stdout.decode("utf-8", errors="replace")
+
+
+def _crlf_tag(lines: list[str]) -> str:
+    """Count CRLF on changed lines before stdout normalizes line endings."""
+    added = deleted = 0
+    for i, line in enumerate(lines):
+        if not line.endswith("\r\n"):
+            continue
+        if i + 1 < len(lines) and lines[i + 1].startswith("\\ "):
+            continue  # Git supplied the LF before its "No newline at end of file" marker.
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            deleted += 1
+    return f" [CRLF -{deleted}/+{added}]" if added or deleted else ""
 
 
 def extract_hunk_headers(diff_text: str, max_headers: int = DEFAULT_MAX_HUNK_HEADERS) -> tuple[list[str], int]:
@@ -1011,19 +1076,34 @@ def read_file_lines_ranged(
 
 
 def _quote_arg(val: str) -> str:
-    if any(ch in val for ch in (" ", "\t", '"')):
+    if any(ch in val for ch in (" ", "\t", '"', "[", "]", "*", "?")):
         escaped = val.replace('"', '\\"')
         return f'"{escaped}"'
     return val
 
 
-def build_drill_cmd(rel_path: str, lines_hint: str | None = None, repo_arg: str | None = None) -> str:
+def build_drill_cmd(
+    rel_path: str,
+    lines_hint: str | None = None,
+    repo_arg: str | None = None,
+    *,
+    base_spec: str | None = None,
+    include_deleted: bool = False,
+    diff_lines: int | None = None,
+) -> str:
     script_ref = sys.argv[0] if (sys.argv and sys.argv[0].endswith("safe_diff.py")) else "scripts/safe_diff.py"
     parts = ["python", "-X", "utf8", _quote_arg(script_ref)]
     if repo_arg and repo_arg != ".":
         parts.extend(["--repo", _quote_arg(repo_arg)])
+    if base_spec is not None:
+        parts.extend(["--base", _quote_arg(base_spec)])
     parts.extend(["--file", _quote_arg(rel_path)])
-    if lines_hint:
+    if include_deleted:
+        parts.append("--include-deleted")
+    if diff_lines is not None:
+        # Historical comparisons have no --lines fallback. The byte cap still applies.
+        parts.extend(["--max-file-lines", str(diff_lines)])
+    if lines_hint and base_spec is None:
         parts.extend(["--lines", lines_hint])
     return " ".join(parts)
 
@@ -1072,9 +1152,35 @@ def render_untracked_or_new_section(
         abs_path, 1, cfg.max_file_lines, cfg.max_new_bytes
     )
     body = "\n".join(preview_lines)
-    suffix = f"\n... [TRUNCATED] Drill-down: {drill}" if (hit_cap or has_more) else ""
+    entry.body_truncated = hit_cap or has_more
+    suffix = f"\n... [TRUNCATED] Drill-down: {drill}" if entry.body_truncated else ""
     full = f"=== {entry.status} {entry.path} ({line_desc}, {size_str}) ===\n{body}{suffix}\n"
     return full, stub
+
+
+def _hunk_samples(lines: list[str]) -> str:
+    """Sample changed lines across the patch, retaining the hunk that each came from."""
+    starts = [i for i, line in enumerate(lines) if line.startswith("@@ ")]
+    if not starts:
+        return ""
+    samples = []
+    for n in sorted({0, len(starts) // 2, len(starts) - 1}):
+        begin = starts[n]
+        end = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        pair = {}
+        for i in range(begin + 1, end):
+            sign = lines[i][:1]
+            if sign in ("+", "-"):
+                pair.setdefault(sign, lines[i].rstrip("\r\n"))
+                if len(pair) == 2:
+                    break
+        if pair:
+            samples.extend([lines[begin].rstrip(), *pair.values()])
+    if not samples:
+        return ""
+    return "[SAMPLE: non-contiguous, not a full patch]\n" + "".join(
+        (line if len(line) <= 140 else line[:137] + "...") + "\n" for line in samples
+    )
 
 
 def render_tracked_diff_section(
@@ -1084,6 +1190,7 @@ def render_tracked_diff_section(
     cfg: Config,
     repo_arg: str | None,
     has_head_commit: bool,
+    include_deleted: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
     """Return (full_section, compact_stub, dynamic_skip_reason).
 
@@ -1097,11 +1204,15 @@ def render_tracked_diff_section(
     if not raw_diff.strip():
         return None, None, "NO-DIFF"
 
-    diff_lines = raw_diff.splitlines()
-    stat_tag = _format_stat_tag(entry)
+    diff_lines = raw_diff.splitlines(keepends=True)
+    stat_tag = _format_stat_tag(entry) + _crlf_tag(diff_lines)
     headers, total_hunks = extract_hunk_headers(raw_diff)
     first_line_hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
-    drill = build_drill_cmd(entry.path, first_line_hint, repo_arg)
+    # --lines always reads disk and cannot reproduce a historical comparison.
+    drill = build_drill_cmd(
+        entry.path, first_line_hint, repo_arg, base_spec=base_spec, include_deleted=include_deleted,
+        diff_lines=len(diff_lines) if base_spec and len(diff_lines) > cfg.max_file_lines else None,
+    )
 
     hunk_block = "\n".join(f"  {h}" for h in headers)
     if total_hunks > len(headers):
@@ -1114,7 +1225,8 @@ def render_tracked_diff_section(
     stub = "\n".join(stub_parts) + "\n"
 
     if len(diff_lines) > cfg.max_file_lines:
-        return stub, stub, None
+        entry.body_truncated = True
+        return stub + _hunk_samples(diff_lines), stub, None
 
     body = raw_diff.rstrip("\r\n")  # keep trailing spaces on the last diff line
     full = f"=== {entry.status} {entry.path}{stat_tag} ===\n{body}\n"
@@ -1200,6 +1312,9 @@ def handle_single_file_mode(
             rel_path = str(abs_path)
     else:
         rel_path = normalize_rel_path(file_arg)
+        relative = Path(rel_path)
+        if relative.anchor or ".." in relative.parts:
+            return 2, f"[ERROR] Expected a path relative to the target directory: {file_arg}\n"
         abs_path = root / rel_path
         if not abs_path.exists() and (target_dir / rel_path).exists():
             abs_path = target_dir / rel_path
@@ -1252,7 +1367,8 @@ def handle_single_file_mode(
             # Explicit --base with zero changes: never fall back to reading the on-disk file.
             return 0, f"=== DIFF {rel_path} (base={base_spec}) [NO-CHANGES] ===\n"
         if diff_text.strip():
-            diff_lines = diff_text.splitlines()
+            diff_lines = diff_text.splitlines(keepends=True)
+            eol_tag = _crlf_tag(diff_lines)
             if not include_deleted and not abs_path.exists():
                 return 0, cap_utf8_output(
                     f"=== D {rel_path} ({len(diff_lines)} diff lines) [DELETED; pass --include-deleted to view] ===\n",
@@ -1260,23 +1376,26 @@ def handle_single_file_mode(
                 )
             if len(diff_lines) > cfg.max_file_lines:
                 headers, total_hunks = extract_hunk_headers(diff_text)
-                hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
-                drill = build_drill_cmd(rel_path, hint, repo_arg)
                 out_lines = [
-                    f"=== DIFF {rel_path} [TRUNCATED: {len(diff_lines)} lines > {cfg.max_file_lines}] ===",
+                    f"=== DIFF {rel_path}{eol_tag} [TRUNCATED: {len(diff_lines)} lines > {cfg.max_file_lines}] ===",
                     "Hunks:",
                     *[f"  {h}" for h in headers],
                 ]
                 if total_hunks > len(headers):
                     out_lines.append(f"  ... (+{total_hunks - len(headers)} more hunks)")
-                out_lines.append(f"Drill-down file lines: {drill}")
-                out_lines.append(
-                    f"Or raise cap: {build_drill_cmd(rel_path, None, repo_arg)} --max-file-lines {min(len(diff_lines), 500)}"
+                if base_spec is None:
+                    hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
+                    out_lines.append(f"Drill-down file lines: {build_drill_cmd(rel_path, hint, repo_arg)}")
+                drill = build_drill_cmd(
+                    rel_path, repo_arg=repo_arg, base_spec=base_spec, include_deleted=include_deleted,
+                    diff_lines=len(diff_lines),
                 )
-                return 0, cap_utf8_output("\n".join(out_lines) + "\n", cfg.max_bytes)
+                out_lines.append(("Raise cap: " if base_spec else "Or raise cap: ") + drill)
+                preview = "\n".join(out_lines) + "\n" + _hunk_samples(diff_lines)
+                return 0, cap_utf8_output(preview, cfg.max_bytes)
             body = diff_text.rstrip("\r\n")  # keep trailing spaces on the last diff line
             return 0, cap_utf8_output(
-                f"=== DIFF {rel_path} ===\n{body}\n",
+                f"=== DIFF {rel_path}{eol_tag} ===\n{body}\n",
                 cfg.max_bytes,
             )
 
@@ -1348,7 +1467,8 @@ def build_report(
         if scan_tag == "PARTIAL":
             return (
                 status_line
-                + "[safe_diff] [SCAN-PARTIAL] Untracked scan truncated/unreadable; cannot declare repository Clean.\n"
+                + (scan_state.warning + "\n" if scan_state.warning else "")
+                + "[safe_diff] [SCAN-PARTIAL] Cannot confirm all untracked paths.\n"
             )
         scope = f"base={base_spec}" if base_spec else "working tree"
         return (
@@ -1356,80 +1476,92 @@ def build_report(
             + f"[safe_diff] Clean ({scope}): 0 changed or untracked files.\n"
         )
 
-    # Pre-render sections so dynamic skips (e.g. NO-DIFF) reflect accurately in the manifest!
-    rendered: list[tuple[ChangeEntry, str, str]] = []
-    if not stat_only:
-        for e in entries:
-            if e.skip_reason is not None:
-                continue
-            if e.status == "??":
-                full, stub = render_untracked_or_new_section(repo_root, e, cfg, repo_arg)
-                rendered.append((e, full, stub))
-            else:
-                full, stub, dyn_skip = render_tracked_diff_section(
-                    repo_root, e, base_spec, cfg, repo_arg, has_head_commit
-                )
-                if dyn_skip is not None:
-                    e.skip_reason = dyn_skip
-                elif full is not None and stub is not None:
-                    rendered.append((e, full, stub))
-
     total_add = sum(e.added for e in entries if e.added is not None)
     total_del = sum(e.deleted for e in entries if e.deleted is not None)
-    skipped_cnt = sum(1 for e in entries if e.skip_reason is not None)
     scope_desc = f"base={base_spec}" if base_spec else ("HEAD vs working tree" if has_head_commit else "unborn repo (no commits)")
 
     header_lines = [
         f"[safe_diff] Repo: {repo_root.name} | Scope: {scope_desc} | Budget: {format_size(cfg.max_bytes)}",
-        f"Summary: {len(entries)} item(s) (+{total_add}/-{total_del}), {skipped_cnt} auto-skipped/collapsed",
+        f"Summary: {len(entries)} item(s) (+{total_add}/-{total_del})",
     ]
     if any(e.xy and e.xy[0] != " " and e.status != "U" for e in entries):
         header_lines.append(
             "[STAGED] XY = index/worktree. Staged changes may be hidden even with [NO-DIFF]. "
             "Review separately in this repo: git diff --cached --stat"
         )
-    header_lines.append("Manifest (priority: source -> config -> tests -> docs):")
-    for e in entries:
-        header_lines.append(format_manifest_line(e))
+    if scan_state.warning:
+        header_lines.append(scan_state.warning)
+    prefix = status_line + "\n".join(header_lines) + "\n"
+    manifest = [format_manifest_line(e) for e in entries]
 
-    manifest_text = status_line + "\n".join(header_lines) + "\n"
+    def heading(full: int, partial: int) -> str:
+        unseen = len(entries) - full - partial
+        return (prefix + f"[COVERAGE] full={full} partial={partial} not-shown={unseen} (manifest items)\n"
+                + "Manifest (priority: source -> config -> tests -> docs):\n" + "\n".join(manifest) + "\n")
+
+    initial = heading(0, 0)
+    used = len(initial.encode("utf-8"))
+    if used > cfg.max_bytes:
+        more = f"[MANIFEST TRUNCATED] Repeat with --stat --max-bytes {used + 256} for all names.\n"
+        return cap_utf8_output(initial.replace("Manifest (priority:", more + "Manifest (priority:", 1), cfg.max_bytes)
     if stat_only:
-        return cap_utf8_output(manifest_text, cfg.max_bytes)
+        return initial
 
-    # Assemble body strictly within cfg.max_bytes.
-    # Reserve space for a possible omitted-files footer.
-    reserve_footer = 320
-    output_parts = [manifest_text]
-    used_bytes = len(manifest_text.encode("utf-8"))
-    omitted: list[str] = []
-
-    if used_bytes >= cfg.max_bytes:
-        return cap_utf8_output(manifest_text, cfg.max_bytes)
-
-    for e, full_sec, stub_sec in rendered:
-        chunk_full = "\n" + full_sec
-        chunk_stub = "\n" + stub_sec
-        full_b = len(chunk_full.encode("utf-8"))
-        stub_b = len(chunk_stub.encode("utf-8"))
-
-        if used_bytes + full_b + reserve_footer <= cfg.max_bytes:
-            output_parts.append(chunk_full)
-            used_bytes += full_b
-        elif used_bytes + stub_b + reserve_footer <= cfg.max_bytes:
-            output_parts.append(chunk_stub)
-            used_bytes += stub_b
+    # Keep room for a continuation command. Avoid per-file subprocesses when the list alone fills the page.
+    available = cfg.max_bytes - used - 320
+    chunks: list[str] = []
+    full_count = partial_count = 0
+    omitted: list[ChangeEntry] = []
+    for i, e in enumerate(entries):
+        if e.skip_reason is not None:
+            continue
+        if available < 80:
+            omitted.extend(item for item in entries[i:] if not item.skip_reason)
+            break
+        try:
+            if e.status == "??" or (base_spec is None and not has_head_commit):
+                e.file_size, e.is_binary, e.line_count, e.line_count_capped = inspect_disk_file(repo_root / e.path)
+                if e.is_binary:
+                    e.skip_reason = "BINARY"
+                else:
+                    full, stub = render_untracked_or_new_section(repo_root, e, cfg, repo_arg)
+            else:
+                full, stub, e.skip_reason = render_tracked_diff_section(
+                    repo_root, e, base_spec, cfg, repo_arg, has_head_commit, include_deleted
+                )
+        except (GitCommandError, OSError) as exc:
+            e.skip_reason = "DIFF-FAILED" if isinstance(exc, GitCommandError) else "READ-FAILED"
+            scan_state.partial = True
+            prefix = prefix.replace("Scan=COMPLETE", "Scan=PARTIAL", 1)
+        updated = format_manifest_line(e)
+        available -= len(updated.encode("utf-8")) - len(manifest[i].encode("utf-8"))
+        manifest[i] = updated
+        if e.skip_reason is not None:
+            continue
+        assert full is not None and stub is not None
+        for section in (full, stub):
+            cost = 1 + len(section.encode("utf-8"))
+            if cost <= available:
+                chunks.append("\n" + section)
+                available -= cost
+                if section is stub or e.body_truncated:
+                    partial_count += 1
+                else:
+                    full_count += 1
+                break
         else:
-            omitted.append(e.path)
+            omitted.extend(item for item in entries[i:] if not item.skip_reason)
+            break
 
+    output_parts = [heading(full_count, partial_count), *chunks]
     if omitted:
-        shown = omitted[:10]
-        extra = f" (+{len(omitted) - len(shown)} more)" if len(omitted) > len(shown) else ""
-        footer = (
-            f"\n[BUDGET REACHED: {format_size(cfg.max_bytes)}] Omitted {len(omitted)} file(s): "
-            f"{', '.join(shown)}{extra}\n"
-            f"Inspect any file with: {build_drill_cmd(shown[0], None, repo_arg)}\n"
+        first = omitted[0]
+        drill = build_drill_cmd(
+            first.path, repo_arg=repo_arg, base_spec=base_spec if first.status != "??" else None,
+            include_deleted=include_deleted,
         )
-        output_parts.append(footer)
+        output_parts.append(f"\n[BUDGET REACHED: {format_size(cfg.max_bytes)}] Omitted {len(omitted)} file(s). "
+                            f"First: {drill}\n")
 
     return cap_utf8_output("".join(output_parts), cfg.max_bytes)
 

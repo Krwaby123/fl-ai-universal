@@ -44,6 +44,199 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
 
 
 class SafeDiffTests(unittest.TestCase):
+    def test_root_dotfiles_and_dot_directories_keep_their_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            rules = repo / ".gitignore"
+            rules.write_bytes(b"*.local\n")
+            _git(repo, "add", ".gitignore")
+            _git(repo, "commit", "-m", "init")
+            rules.write_bytes(b"*.local\n*.private\n")
+            (repo / "gitignore").write_bytes(b"distinct file\n")
+            work = repo / ".github" / "workflows"
+            work.mkdir(parents=True)
+            (work / "build.yml").write_bytes(b"name: test\n")
+
+            code, out, err = _run_cli(["--repo", tmp])
+            self.assertEqual(0, code, err)
+            self.assertIn("Scan=COMPLETE", out)
+            self.assertIn(" M .gitignore (+1/-0)", out)
+            self.assertIn("+*.private", out)
+            self.assertIn("?? gitignore", out)
+            self.assertIn("1: distinct file", out)
+            self.assertIn("?? .github/workflows/build.yml", out)
+            self.assertIn("1: name: test", out)
+            code, out, err = _run_cli(["--repo", tmp, "--file", ".//.gitignore", "--lines", "1:2"])
+            self.assertEqual(0, code, err)
+            self.assertIn("2: *.private", out)
+            self.assertNotIn("distinct file", out)
+            for invalid in ("../outside", ".//../outside", "gitignore/../../outside"):
+                code, out, err = _run_cli(["--repo", tmp, "--file", invalid, "--lines", "1:2"])
+                self.assertEqual(2, code, out)
+                self.assertIn("Expected a path relative", err)
+
+    def test_git_ignored_siblings_are_excluded_before_collapse_or_any_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / ".gitignore").write_bytes(b"*.local\n!visible.local\nprivate/\n")
+            (repo / ".git" / "info" / "exclude").write_bytes(b"*.machine\n")
+            src = repo / "src"
+            (src / "private").mkdir(parents=True)
+            (src / "visible.local").write_bytes(b"kept by negation\n")
+            hidden = ["dev.local", "config.machine", "private/test.py"]
+            for rel in hidden:
+                (src / rel).write_bytes(b"FAKE_IGNORED_VALUE\n")
+            nested = src / "nested"
+            nested.mkdir()
+            (nested / ".gitignore").write_bytes(b"*.private\n")
+            (nested / "dev.private").write_bytes(b"FAKE_IGNORED_VALUE\n")
+            for flags in ([], ["--no-filter"], ["--stat"]):
+                with self.subTest(flags=flags), mock.patch.object(
+                    safe_diff, "inspect_disk_file", wraps=safe_diff.inspect_disk_file
+                ) as inspect:
+                    code, out, err = _run_cli(["--repo", tmp, "--max-untracked-per-dir", "1", *flags])
+                    self.assertEqual(0, code, err)
+                    self.assertIn("Scan=COMPLETE", out)
+                    self.assertIn("?? src/visible.local", out)
+                    self.assertIn("?? src/nested/.gitignore", out)
+                    self.assertNotIn("COLLAPSED", out)
+                    if "--stat" not in flags:
+                        self.assertIn("1: kept by negation", out)
+                    inspected = {call.args[0].resolve() for call in inspect.call_args_list}
+                    for rel in [*hidden, "nested/dev.private"]:
+                        self.assertNotIn("src/" + rel, out)
+                        self.assertNotIn((src / rel).resolve(), inspected)
+                    self.assertNotIn("FAKE_IGNORED_VALUE", out)
+
+    def test_unverified_untracked_expansion_never_previews_or_reports_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "src").mkdir()
+            (repo / "src" / "test.py").write_bytes(b"never preview\n")
+            real_run_git = safe_diff.run_git
+            for rc, stdout, stderr in (
+                (128, b"", b"fatal: unavailable"),
+                (1, b"", b"warning: unreadable ignore file"),
+                (0, b"./src/unknown\0", b""),
+                (0, b"./src/test.py", b""),
+            ):
+                def broken_check(repo_root, args, **kwargs):
+                    if args[0] == "check-ignore":
+                        return subprocess.CompletedProcess(args, rc, stdout, stderr)
+                    return real_run_git(repo_root, args, **kwargs)
+
+                with self.subTest(rc=rc, stdout=stdout), mock.patch.object(
+                    safe_diff, "run_git", side_effect=broken_check
+                ), mock.patch.object(safe_diff, "inspect_disk_file") as inspect:
+                    code, out, err = _run_cli(["--repo", tmp, "--no-filter"])
+                    self.assertEqual(2, code, err)
+                    self.assertIn("check-ignore", err)
+                    self.assertEqual("", out)
+                    inspect.assert_not_called()
+
+    def test_limited_reports_do_not_render_omitted_files(self) -> None:
+        for prefix in ("src/", "src/main/java/com/example/business/reports/"):
+            paths = [f"{prefix}M{i:03}.java" for i in range(300)]
+            changes = [safe_diff.ChangeEntry(path=path, status="M", xy=" M") for path in paths]
+            with self.subTest(prefix=prefix), mock.patch.object(
+                safe_diff, "parse_git_status_porcelain_z", return_value=changes
+            ), mock.patch.object(safe_diff, "collect_numstat", return_value={p: (1, 1, False) for p in paths}), \
+                    mock.patch.object(safe_diff, "has_git_head", return_value=True), \
+                    mock.patch.object(safe_diff, "get_tracked_diff", return_value="@@ -1 +1 @@\n-old\n+new\n") as diff, \
+                    mock.patch.object(safe_diff, "inspect_disk_file") as disk:
+                report = safe_diff.build_report(Path.cwd(), None, False, False, False,
+                                                safe_diff.Config(), ".", safe_diff.ScanState())
+                self.assertLessEqual(len(report.encode()), 12288)
+                self.assertIn("[COVERAGE]", report)
+                self.assertIn("300 item(s)", report)
+                self.assertLess(diff.call_count, 100)
+                disk.assert_not_called()
+                if prefix == "src/":
+                    self.assertIn("+new", report)
+                    self.assertIn("[BUDGET REACHED", report)
+                    self.assertIn(paths[-1], report)
+                else:
+                    diff.assert_not_called()
+                    self.assertIn("[MANIFEST TRUNCATED]", report)
+                    self.assertIn("--stat --max-bytes", report)
+
+    def test_partial_report_retains_verified_files_and_marks_failed_bodies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            for name in ("a.py", "b.py"):
+                (repo / name).write_bytes(b"before\n")
+            _git(repo, "add", "a.py", "b.py")
+            _git(repo, "commit", "-m", "base")
+            for name in ("a.py", "b.py"):
+                (repo / name).write_bytes(b"after\n")
+            (repo / "local").mkdir()
+            (repo / "local/settings.txt").write_bytes(b"UNVERIFIED_VALUE")
+            real = safe_diff.get_tracked_diff
+
+            def timeout(root, path, base):
+                if path == "a.py":
+                    raise safe_diff.GitCommandError("timeout")
+                return real(root, path, base)
+
+            with mock.patch.object(safe_diff, "_filter_expanded_untracked",
+                                   side_effect=safe_diff.GitCommandError("unverified")), \
+                    mock.patch.object(safe_diff, "get_tracked_diff", side_effect=timeout):
+                rc, out, err = _run_cli(["--repo", tmp])
+            self.assertEqual(0, rc, err)
+            self.assertIn("Scan=PARTIAL", out)
+            self.assertIn("UNVERIFIED", out)
+            self.assertNotIn("UNVERIFIED_VALUE", out)
+            self.assertNotIn("settings.txt", out)
+            self.assertIn("DIFF-FAILED", out)
+            self.assertIn("+after", out)
+            self.assertIn("full=1 partial=0 not-shown=1", out)
+
+    def test_sample_covers_distinct_hunks_and_is_not_counted_as_complete(self) -> None:
+        diff = "".join(f"@@ -{i} +{i} @@ method{i}\n-old{i}\n+new{i}\n" for i in range(1, 10))
+        entries = [safe_diff.ChangeEntry(name, "M") for name in ("a.java", "b.java")]
+        with mock.patch.object(safe_diff, "get_tracked_diff", side_effect=[diff, "+[TRUNCATED]\n"]), \
+                mock.patch.object(safe_diff, "has_git_head", return_value=True), \
+                mock.patch.object(safe_diff, "parse_git_status_porcelain_z", return_value=entries), \
+                mock.patch.object(safe_diff, "collect_numstat", return_value={}):
+            full = safe_diff.build_report(Path.cwd(), None, False, False, False,
+                                          safe_diff.Config(max_file_lines=10), ".", safe_diff.ScanState())
+        self.assertIn("full=1 partial=1 not-shown=0", full)
+        self.assertIn("TRUNCATED", full)
+        self.assertIn("[SAMPLE", full)
+        for number in (1, 5, 9):
+            self.assertIn(f"+new{number}", full)
+
+    def test_empty_status_with_warnings_does_not_imply_clean(self) -> None:
+        warning = subprocess.CompletedProcess(["git"], 0, b"", b"unreadable directory")
+        with mock.patch.object(safe_diff, "run_git", return_value=warning), \
+                mock.patch.object(safe_diff, "has_git_head", return_value=True), \
+                mock.patch.object(safe_diff, "collect_numstat", return_value={}):
+            report = safe_diff.build_report(Path.cwd(), None, False, False, False,
+                                            safe_diff.Config(), ".", safe_diff.ScanState())
+        self.assertIn("Scan=PARTIAL", report)
+        self.assertIn("[UNVERIFIED]", report)
+        self.assertNotIn("Clean", report)
+
+    def test_repo_budget_cannot_raise_local_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".agents").mkdir(parents=True)
+            user = Path(tmp) / "home"
+            (user / ".ai-tools").mkdir(parents=True)
+            cfg = repo / ".agents/safe_diff.json"
+            cfg.write_bytes(b'{"max_bytes":9000000,"max_file_lines":900000}')
+            with mock.patch.object(Path, "home", return_value=user):
+                self.assertEqual(12288, safe_diff.load_config(repo).max_bytes)
+                self.assertEqual(150, safe_diff.load_config(repo).max_file_lines)
+                (user / ".ai-tools/safe_diff.json").write_bytes(b'{"max_bytes":20000}')
+                self.assertEqual(20000, safe_diff.load_config(repo).max_bytes)
+                cfg.write_bytes(b'{"max_bytes":900}')
+                self.assertEqual(900, safe_diff.load_config(repo).max_bytes)
+
     def test_unstaged_modify_and_untracked_without_touching_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -111,6 +304,56 @@ class SafeDiffTests(unittest.TestCase):
             self.assertIn("[TRUNCATED", out)
             self.assertIn("--lines", out)
             self.assertNotIn("x_5000 = 5000", out)
+
+    def test_tracked_bracket_filename_selects_only_that_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            route = "app/[id]/page.tsx"
+            other = "app/i/page.tsx"
+            for path in (route, other):
+                (repo / path).parent.mkdir(parents=True)
+                (repo / path).write_bytes(b"old\n")
+            _git(repo, "add", "app")
+            _git(repo, "commit", "-m", "routes")
+            (repo / route).write_bytes(b"new route\n")
+            (repo / other).write_bytes(b"unrelated page\n")
+            code, out, err = _run_cli(["--repo", tmp, "--file", route])
+            self.assertEqual(0, code, err)
+            self.assertIn("+new route", out)
+            self.assertNotIn(other, out)
+            self.assertNotIn("unrelated page", out)
+            self.assertIn('--file "app/[id]/page.tsx"', safe_diff.build_drill_cmd(route))
+            code, out, err = _run_cli(["--repo", tmp])
+            self.assertEqual(0, code, err)
+            self.assertEqual(1, out.count("+unrelated page"))
+
+    def test_crlf_only_changes_are_counted_and_visible_even_in_truncated_diffs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            script = repo / "run.sh"
+            before = b"#!/bin/sh\necho ok\necho done\n"
+            script.write_bytes(before)
+            _git(repo, "add", "run.sh")
+            _git(repo, "commit", "-m", "LF")
+            script.write_bytes(before.replace(b"\n", b"\r\n"))
+            for flags in ([], ["--file", "run.sh"], ["--file", "run.sh", "--max-file-lines", "10"]):
+                code, out, err = _run_cli(["--repo", tmp, *flags])
+                self.assertEqual(0, code, err)
+                self.assertNotIn("[NO-DIFF]", out)
+                self.assertIn("[CRLF -0/+3]", out)
+                if not flags:
+                    self.assertIn(" M run.sh (+3/-3)", out)
+                if "--max-file-lines" in flags:
+                    self.assertIn("[TRUNCATED:", out)
+            _git(repo, "add", "run.sh")
+            _git(repo, "commit", "-m", "CRLF")
+            script.write_bytes(before)
+            code, out, err = _run_cli(["--repo", tmp, "--max-file-lines", "10"])
+            self.assertEqual(0, code, err)
+            self.assertIn("[CRLF -3/+0]", out)
+            self.assertIn("[TRUNCATED:", out)
 
     def test_python_indentation_bug_is_never_hidden(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,11 +490,12 @@ class SafeDiffTests(unittest.TestCase):
             (repo / "dump.csv").write_text("a,b,c\n" * 4500, encoding="utf-8")
             # Small config JSON must NOT be filtered as large data!
             (repo / "settings.json").write_text('{"debug": true}\n', encoding="utf-8")
-            # Oversized untracked dir should collapse
+            # Collapse counts all visible siblings before skipping binaries.
             spam_dir = repo / "spam_assets"
             spam_dir.mkdir()
             for idx in range(35):
-                (spam_dir / f"item_{idx:02d}.txt").write_text("hi\n", encoding="utf-8")
+                extension = "txt" if idx < 30 else "png"
+                (spam_dir / f"item_{idx:02d}.{extension}").write_text("hi\n", encoding="utf-8")
 
             code, out, err = _run_cli(["--repo", str(repo)])
             self.assertEqual(code, 0, err)
@@ -425,6 +669,44 @@ class SafeDiffTests(unittest.TestCase):
             self.assertIn("[NO-CHANGES]", out)
             self.assertIn("base=HEAD..HEAD", out)
             self.assertNotIn("def hello", out)
+
+    def test_base_drill_commands_keep_the_comparison_instead_of_reading_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            demo = repo / "demo.py"
+            for version in ("old", "new"):
+                # More than 500 diff lines, but still well under the byte budget.
+                demo.write_bytes((f"{version}\n" * 275).encode())
+                _git(repo, "add", "demo.py")
+                _git(repo, "commit", "-m", version)
+            demo.write_bytes(b"worktree only\n")
+            args = ["--repo", tmp, "--base", "HEAD~1..HEAD", "--max-file-lines", "10"]
+            for flags in ([], ["--file", "demo.py"]):
+                code, out, err = _run_cli([*args, *flags])
+                self.assertEqual(0, code, err)
+                self.assertIn("[TRUNCATED:", out)
+                self.assertNotIn("--lines", out)
+                cmd = next(line for line in out.splitlines() if "--file demo.py" in line)
+                self.assertIn("--base HEAD~1..HEAD", cmd)
+                self.assertIn("--max-file-lines", cmd)
+                # Run the suggested comparison, independently of the current checkout.
+                replay = cmd[cmd.index("--base "):].split()
+                code, body, err = _run_cli(["--repo", tmp, *replay])
+                self.assertEqual(0, code, err)
+                self.assertIn("+new", body)
+                self.assertNotIn("worktree only", body)
+
+            code, out, err = _run_cli([*args, "--max-bytes", "800"])
+            self.assertEqual(0, code, err)
+            self.assertIn("[BUDGET REACHED", out)
+            self.assertIn("--base HEAD~1..HEAD --file demo.py", out)
+            code, out, err = _run_cli(
+                ["--repo", tmp, "--base", "HEAD~1", "--max-file-lines", "10", "--file", "demo.py"]
+            )
+            self.assertEqual(0, code, err)
+            self.assertIn("--base HEAD~1 --file demo.py", out)
+            self.assertNotIn("--lines", out)
 
     def test_base_validation_precedes_file_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
