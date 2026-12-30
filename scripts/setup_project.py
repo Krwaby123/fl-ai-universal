@@ -24,7 +24,7 @@ import re
 import stat
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from functools import wraps
@@ -529,7 +529,7 @@ def build_global_rules_body(
             if handoff_style is None:
                 lines.append(
                     "6. **项目规则优先**：构建、测试、协作及冲突以项目 `AGENTS.md` 或 `README.md` 为准。"
-                    "拉取、升级或同步 `fl-ai-universal` 时，在开发仓拉取后重读并遵循其 `AI_SETUP.md`。"
+                    "拉取、升级或同步 `fl-ai-universal` 时，核对 origin，仓址不明先问。在开发仓拉取后重读并遵循其 `AI_SETUP.md`。"
                 )
                 continue
             lines.append(
@@ -538,6 +538,8 @@ def build_global_rules_body(
             )
             continue
         line = raw_line.replace("<fl-ai-universal>/scripts/safe_diff.py", safe_diff_ref)
+        if handoff_style is None and source_ref != f"<{REPO_NAME}>":
+            line = line.replace("（占位符换成本机仓路径）", "")
         line = line.replace("<fl-ai-universal>/multi-agent.md", multi_agent_ref)
         line = line.replace("<fl-ai-universal>", source_ref)
         if handoff_dir and raw_line.startswith("5. "):
@@ -1624,7 +1626,7 @@ def _remove_retired_skill(
 
 @dataclass(frozen=True)
 class PlannedTarget:
-    op: str  # UPDATE | DELETE | DELETE-PENDING | SKIP
+    op: str  # UPDATE | SWITCH-PENDING | DELETE | DELETE-PENDING | SKIP
     canonical_intent: str  # UPDATE | DELETE_ELIGIBLE | DELETE_DIR_ELIGIBLE | SKIP
     path: Path
     detail: str
@@ -1707,7 +1709,7 @@ def _compute_plan_digest(targets: list[PlannedTarget]) -> str:
 
 def _classify_plan_status(targets: list[PlannedTarget]) -> str:
     warning_codes = {"USER-MODIFIED", "MULTI-BLOCK", "CORRUPT-MARKER", "CONFLICT", "DELETE-CONFIRM-REQUIRED"}
-    if any(t.reason_code in warning_codes or t.op == "DELETE-PENDING" for t in targets):
+    if any(t.reason_code in warning_codes or t.op in ("DELETE-PENDING", "SWITCH-PENDING") for t in targets):
         return "NEEDS-CONFIRM"
     if any(t.op in ("UPDATE", "DELETE") for t in targets):
         return "CLEAN"
@@ -1800,6 +1802,17 @@ def _refresh_verified_managed_spans(
     for extra_span in reversed(matching_spans[1:]):
         updated = _remove_block_span(updated, extra_span, trim_leading_blank=False)
     updated = updated[: first.start] + new_block + updated[first.end_no_eol :]
+
+    # Inspect only verified local blocks, never user text outside them. Older
+    # markerless formats are already matched against the current root exactly.
+    if detected_mode == effective_mode == "local":
+        for span in matching_spans:
+            previous = raw_text[span.start : span.end_no_eol]
+            match = re.search(r'`python -X utf8 (.+?)/scripts/safe_diff\.py"? --repo ', previous)
+            old = match[1].removeprefix('"').replace('\\"', '"') if match else None
+            if old != current_repo_posix:
+                detail = f"SOURCE-CHANGE: {old or '(unknown)'} -> {current_repo_posix}"
+                return ("SWITCH-PENDING", updated, detail, "SOURCE-CHANGE")
 
     detail = (
         f"Consolidated {len(matching_spans)} verified {label} blocks into one up-to-date block"
@@ -2955,6 +2968,7 @@ def _build_update_plan(
     tools: list[str] | None,
     include_global: bool,
     confirm_delete: bool,
+    confirm_source_change: bool = False,
     stamp: str,
 ) -> tuple[UpdatePlan, list[Action]]:
     """Build a complete, read-only update plan from live disk bytes (never creates or re-appends)."""
@@ -2974,6 +2988,10 @@ def _build_update_plan(
     delete_file_entries: list[tuple[Path, Path]] = []
 
     def _add_target(item: PlannedTarget, *, visible: bool = True) -> None:
+        if item.op == "SWITCH-PENDING":
+            item = replace(item, canonical_intent="SWITCH")
+            if confirm_source_change:
+                item = replace(item, op="UPDATE", reason_code="OK", detail="Confirmed " + item.detail)
         targets.append(item)
         if visible:
             visible_actions.append(item.to_action())
@@ -3050,7 +3068,7 @@ def _build_update_plan(
                             allow_multi_consolidate=False,
                             explicit_portable=None,
                         )
-                        new_b = updated_text.encode("utf-8") if (op == "UPDATE" and updated_text is not None) else None
+                        new_b = updated_text.encode("utf-8") if updated_text is not None else None
                         _add_target(
                             PlannedTarget(op, "UPDATE" if op == "UPDATE" else "SKIP", rules_dst, detail, code, True, rr_sha, new_bytes=new_b),
                             visible=True,
@@ -3139,7 +3157,7 @@ def _build_update_plan(
                             allow_multi_consolidate=False,
                             explicit_portable=None,
                         )
-                        new_b = updated.encode("utf-8") if (op == "UPDATE" and updated is not None) else None
+                        new_b = updated.encode("utf-8") if updated is not None else None
                         _add_target(
                             PlannedTarget(op, "UPDATE" if op == "UPDATE" else "SKIP", rules_dst, detail, code, True, rr_sha, new_bytes=new_b),
                             visible=True,
@@ -3197,7 +3215,7 @@ def _build_update_plan(
                 allow_markerless_official=True,
                 explicit_portable=None,
             )
-            new_b = updated_text.encode("utf-8") if (op == "UPDATE" and updated_text is not None) else None
+            new_b = updated_text.encode("utf-8") if updated_text is not None else None
             _add_target(
                 PlannedTarget(op, "UPDATE" if op == "UPDATE" else "SKIP", agents_dst, detail, code, True, ag_sha, new_bytes=new_b),
                 visible=True,
@@ -3271,9 +3289,12 @@ def update_managed(
     dry_run: bool = False,
     expect_plan: str | None = None,
     confirm_delete: bool = False,
+    confirm_source_change: bool = False,
     stamp: str | None = None,
 ) -> UpdateResult:
     """Lossless update-only entry point: updates ONLY verified managed regions, never re-appends, locks full batch."""
+    if confirm_source_change and (dry_run or not expect_plan):
+        raise ValueError("--confirm-source-change requires --expect-plan from a prior preview and cannot be used with --dry-run.")
     if confirm_delete and not expect_plan:
         raise ValueError("--confirm-delete requires --expect-plan <digest> from a prior --dry-run preview.")
     if expect_plan is not None and not HEX64_RE.match(expect_plan):
@@ -3313,6 +3334,7 @@ def update_managed(
             tools=tools,
             include_global=include_global,
             confirm_delete=confirm_delete,
+            confirm_source_change=confirm_source_change,
             stamp=date_str,
         )
         if expect_plan is not None and live_plan.digest != expect_plan:
@@ -3320,6 +3342,9 @@ def update_managed(
                 f"Target files changed since preview (expected plan {expect_plan[:12]}..., live plan {live_plan.digest[:12]}...); "
                 "aborted entire batch with zero writes and zero deletes. Re-run --update --dry-run to inspect the latest state."
             )
+
+        if any(t.op == "SWITCH-PENDING" for t in live_plan.targets):
+            raise ValueError("SOURCE-CHANGE: entire batch stopped. Review --update --dry-run and explicitly authorize --confirm-source-change with --expect-plan.")
 
         # All targets verified in-lock; now execute verified updates, then confirmed file deletes, then confirmed empty dir removals only.
         for item in live_plan.targets:
@@ -3355,6 +3380,8 @@ def format_update_hints(result: UpdateResult, *, dry_run: bool, confirm_delete: 
             1 for t in result.targets if t.reason_code in ("USER-MODIFIED", "MULTI-BLOCK", "CORRUPT-MARKER", "CONFLICT")
         )
         parts: list[str] = []
+        if any(t.op == "SWITCH-PENDING" for t in result.targets):
+            parts.append("运行目录将变更，可能解除版本固定。仅经用户明确同意后附加 --confirm-source-change 和 --expect-plan，否则整批不写入")
         if warn_count:
             parts.append(f"{warn_count} 处检测到用户自改/多块/冲突（已跳过保护，AI 严禁擅自手改覆盖）")
         if pending_del_files or pending_del_dirs:
@@ -3666,6 +3693,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="With --update --expect-plan <digest>: authorize removing verified untouched official retired files listed in the preview",
     )
+    parser.add_argument("--confirm-source-change", action="store_true", help="Authorize the previewed runtime directory changes with --update --expect-plan")
     parser.add_argument("--home", default=None, help=argparse.SUPPRESS)  # test isolation only
     parser.add_argument("--dry-run", action="store_true", help="Preview planned actions without writing files")
     parser.add_argument(
@@ -3702,8 +3730,8 @@ def main(argv: list[str] | None = None) -> int:
     home_dir = Path(args.home) if args.home is not None else Path.home()
     prefix = "[DRY-RUN] " if args.dry_run else ""
 
-    if not args.update and (args.expect_plan is not None or args.confirm_delete):
-        print("[ERROR] --expect-plan and --confirm-delete can only be used with --update.", file=sys.stderr)
+    if not args.update and (args.expect_plan is not None or args.confirm_delete or args.confirm_source_change):
+        print("[ERROR] --expect-plan, --confirm-delete and --confirm-source-change require --update.", file=sys.stderr)
         return 2
 
     if args.update:
@@ -3737,6 +3765,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 expect_plan=args.expect_plan,
                 confirm_delete=args.confirm_delete,
+                confirm_source_change=args.confirm_source_change,
             )
         except StalePlanError as exc:
             print(f"[PLAN-STALE] {exc}", file=sys.stderr)

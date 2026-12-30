@@ -38,7 +38,7 @@
 | [multi-agent.md](multi-agent.md) | 评审 4 原则 + 可选接力流程 | 上半部分 4 条原则可直接用于跨模型或单工具子代理复审；下半部分按需取用 |
 | [scripts/safe_diff.py](scripts/safe_diff.py) | 只读查看改动 | 报告正文覆盖范围，大改动给出抽样和补看入口 |
 | [scripts/handoff.py](scripts/handoff.py) | 可选跨模型仓外交接助手 | 零依赖纯标准库，不读交接目录上层，支持按仓匹配最新任务与顺延递增编号 |
-| [scripts/guard_diff_hook.py](scripts/guard_diff_hook.py) | 可选裸 `git diff` 硬拦截 Hook | 单文件适配多客户端，需手动注册与解绑 |
+| [scripts/guard_diff_hook.py](scripts/guard_diff_hook.py) | 可选 Git 大补丁拦截 Hook | 单文件适配多客户端，需手动注册与解绑 |
 | [scripts/setup_project.py](scripts/setup_project.py) | 项目级接入、全局装卸与无损一键更新 | 指纹校验只动托管区、绝不覆盖自改与回填已删块，支持 `--update --expect-plan` 锁内整批验签与 `--remove-global` 卸载 |
 
 ---
@@ -104,7 +104,7 @@ fl-ai-universal/
     ├── test_safe_diff.py              # safe_diff.py 单元测试
     ├── handoff.py                     # 跨模型仓外文件交接守卫
     ├── test_handoff.py                # handoff.py 单元测试
-    ├── guard_diff_hook.py             # 可选跨客户端裸 git diff 拦截 Hook
+    ├── guard_diff_hook.py             # 可选跨客户端 Git 补丁拦截 Hook
     └── test_guard_diff_hook.py        # guard_diff_hook.py 单元测试
 ```
 

@@ -21,6 +21,7 @@ python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
 - **无损一键更新（`--update`）**：与首次安装彻底分离，**只刷新仍处于托管且校验通过的区域**，绝不新建缺件、绝不向已删光我方块的文件回填、严禁组合 `--force` 或 `--portable`（自动保真原 `local`/`portable` 模式）。可单跑全局，或附加 `--target <项目>` 合并全局与当前项目一次更新（仅更新当前项目传 `--global-tools none`）。
 - 同一用户下，新版安装、卸载、修改交接目录和更新共用一把写锁。预览不建锁。旧版脚本、其他用户和外部编辑器不受此锁约束。
 - **命令行更新必须带预览指纹**。`--update --dry-run` 零落盘并输出覆盖全批候选目标完整原始字节的 `[PLAN-DIGEST=…]` 与 `[UPDATE-STATUS=UP-TO-DATE|CLEAN|NEEDS-CONFIRM]`。落盘执行按序拿齐 `~/.config/fl-ai-universal/locks/` 下全部目标排他锁，锁内重读并复核整批计划通过后才执行首笔写删。计划变动即报 `[PLAN-STALE]`，不改目标文件。
+- **切换运行目录**。本地规则引用的脚本根目录变化时，预览列出 `[SWITCH-PENDING]` 和新旧目录，整批为 `NEEDS-CONFIRM`。经用户确认全部切换项后才用相同范围执行 `--update --confirm-source-change --expect-plan <指纹>`。单独确认删除不能授权换目录，手工 Hook 不随规则切换。
 - **旧版小助手与删除确认**：`--update` 对未改动的官方已停用 `human-sync-gate/SKILL.md` 及随之变空的上级目录逐项报 `[DELETE-PENDING]` 并纳入 `[PLAN-DIGEST]`，须用户明确同意后同时传 `--confirm-delete --expect-plan <64位指纹>` 才按清单清理（目录集合变化即整批 `[PLAN-STALE]`；已知停用路径上的自改或用户自有 `SKILL.md` 报 `USER-MODIFIED` 触发 `NEEDS-CONFIRM` 停手且永不删除）；`--remove-global` 仅清理全局未改动官方副本。
 - **项目级只追加不覆盖**：无 `AGENTS.md` 时复制 `templates/AGENTS.md`（「能力与成本权衡」和第 1～5 条包进 `scope: project-full` 托管块，第 6 条构建命令在块外永不被常规更新覆盖），`--portable` 保留占位符；已有文件无托管块时，末尾追加同一原则与两条工具使用说明，已有合法旧 `full` 标记且前 5 条精确命中历史官方前缀时原地包裹前 5 条并原字节保留第 6 条及以后，有歧义即跳过；仅 `--target --force` 才整份重置模板。
 - **全局重叠提示**：本机已装托管全局规则时，项目级预览与执行都会输出 `[GLOBAL-OVERLAP]`，提醒同一工具会重复加载规则；只提示，不改变写入行为。
@@ -93,15 +94,15 @@ $draft = Join-Path $env:TEMP "ai-scratch\$(Split-Path -Leaf (Get-Location).Path)
 python -X utf8 scripts/handoff.py next --repo . --task 2026-12-27-my-task --stage impl --model gemini --input-file $draft
 ```
 
-## 四、`guard_diff_hook.py` — 可选跨客户端裸 `git diff` 拦截 Hook
+## 四、`guard_diff_hook.py` — 可选跨客户端 Git 补丁拦截 Hook
 
 习惯纠偏器，纯标准库，不执行待检命令、不改用户配置，**不是安全沙箱**。
 
-**放行**：非 `git diff` 命令、引号内字面量、引号外 `#` 注释之后的文本；`diff` 之后、`--` 之前的纯摘要参数 `--quiet` `--stat` `--numstat` `--shortstat` `--name-only` `--name-status` `--summary` `--check` `--dirstat` `--raw`，但同时带 `-p` / `--patch` / `-U` / `--binary` / `--no-quiet` / `--patch-with-*` 仍拦截；`git diff -- <具体非通配路径>`，等价全仓、父目录或含通配仍拦截，目录或大文件仍可能输出大补丁，12 KB 上限只由 `safe_diff.py` 保证。
+**放行**：摘要或关闭补丁（如 `--stat`、`--name-only`、`-s`），普通 `git log`、`git show HEAD:文件`、直接接 `| head -50` 等限量输出。引号内的命令文本、注释和常见 heredoc 正文不当成独立命令。显式补丁参数如 `-p`、`--patch`、`-U3` 优先于摘要。
 
-**拦截**，判断前跳过 `NAME=value` 前缀、`&` 调用符与行尾注释：裸 `git diff`、`--cached`、`--exit-code`、`HEAD`、`A..B`、`-- .`；省略 `--` 的 `git diff src/main.py`，补 `--` 即放行；`git diff | head` 等管道，属有限误杀。
+**拦截**：未限定输出的 `git diff`、`git show HEAD`、`git log -p` 等补丁，包括简单括号和 `time` 前缀。工作区 `git diff -- scripts` 仍可按目录查看。带版本的比较如 `git diff HEAD~50 -- src` 请先加 `--stat` 或指定文件。可识别 `git diff src/main.py` 和 `git diff HEAD~1 src/main.py`。
 
-**已知边界**：不解析短参数拼接如 `-wp`、`bash -c` / `$()` 嵌套与复杂 PowerShell 转义；不拦 `git show`、`git log -p` 等同样输出大补丁的命令；包装命令覆盖以宿主为准。
+**已知边界**：不读磁盘，按路径形态估计文件，目录、无扩展名文件和分支名可能混淆。复杂 shell 嵌套、转义、重定向和拼接短参数如 `-wp` 不保证识别。单文件和按行截取仍可能很大，字节预算由 `safe_diff.py` 保证。
 
 > **卸载红线，必读**：异常放行 `exit 0` 只覆盖脚本启动后的运行期异常。脚本文件丢失时 Python 在启动前就返回 `2`，Claude Code、Codex、Gemini CLI 都可能据此拒绝所有 Shell 命令。`--remove-global` 不卸载手工 Hook；迁移、重命名或删除本仓前，务必先按下表解除注册。
 

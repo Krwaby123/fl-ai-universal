@@ -40,8 +40,19 @@ class CommandInspectionTests(unittest.TestCase):
             "git diff HEAD~2 HEAD",
             "git diff --exit-code",
             "git diff --exit-code 3eea59b 0154da9",
-            "git diff src/main.py",
-            "git diff | head -n 50",
+            "git diff HEAD~50 -- src",
+            "git diff || head -50",
+            "git diff | head -n -50",
+            "git diff | head -50 && git diff",
+            "(git diff)",
+            "time git diff",
+            "git show HEAD",
+            "git -C repo show",
+            "git show -p --stat HEAD",
+            "git log -p",
+            "git log --patch --stat",
+            "git log -U3",
+            "cat <<'EOF'\ngit diff\nEOF\ngit log -p",
             "git diff | wc -l",
             "git status && git diff",
             "git status\ngit diff",
@@ -103,6 +114,20 @@ class CommandInspectionTests(unittest.TestCase):
             "git -C repo --no-pager diff --name-only HEAD~1",
             "git status",
             "git log -n 5 --oneline",
+            "git log --stat",
+            "git log -p -- src/foo.py",
+            "git show --no-patch HEAD",
+            "git show -s --format=%H HEAD",
+            "git show --stat",
+            "git show HEAD:src/main.py",
+            "git diff src/foo.py",
+            "git diff HEAD~1 src/foo.py",
+            "git diff HEAD~50 -- src/foo.py",
+            "git diff | head -50",
+            "git diff | head -n 50",
+            "cat <<'EOF'\ngit diff\nEOF",
+            "cat <<-EOF\r\n\tgit diff\r\n\tEOF\r\n",
+            'echo "(git diff)"',
             'echo "git diff"',
             "echo ok # foo; git diff",
             "FOO=1 echo git diff",
@@ -150,6 +175,7 @@ class CommandInspectionTests(unittest.TestCase):
                 self.assertIsNotNone(hook.inspect_command(cmd), f"Expected broad pathspec block: {cmd}")
 
     def test_deny_reasons_preserve_original_diff_semantics(self) -> None:
+        self.assertNotIn("--base HEAD~1..", hook.inspect_command("git diff HEAD~1 Makefile") or "")
         staged = hook.inspect_command("git diff --cached")
         self.assertIsNotNone(staged)
         self.assertIn("git diff --cached --stat", staged or "")

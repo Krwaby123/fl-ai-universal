@@ -1,31 +1,21 @@
 #!/usr/bin/env python3
-"""Optional cross-client PreToolUse/BeforeTool hook guarding raw unbounded `git diff`.
-
-Lightweight habit guardrail (<=250 lines, stdlib-only, read-only, no Git/disk/config I/O).
-Fail-open after startup (bad args/JSON/quotes exit 0, never exit 2); unregister hooks before
-moving or deleting this repo (missing script makes Python exit 2).
-Known boundaries: combined short flags (`-wp`, `-wU3`), nested wrappers (`bash -c`, `$()`).
-"""
+"""Read-only Git patch guard. Fail open on invalid input. No Git, config or filesystem probes."""
 from __future__ import annotations
-
-import sys
-
-sys.dont_write_bytecode = True
 
 import argparse
 import json
 import os
 import posixpath
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 if sys.platform.startswith("win"):
-    for _name in ("stdin", "stdout", "stderr"):
-        _s = getattr(sys, _name, None)
-        if _s is not None and hasattr(_s, "reconfigure"):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
             try:
-                _s.reconfigure(encoding="utf-8", errors="replace")
+                stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
 
@@ -64,50 +54,47 @@ def _is_broad_pathspec(pathspec: str) -> bool:
     return norm in (".", "..") or norm.startswith("../") or norm.lstrip("/") == ""
 
 
+# Separate shell operators only outside quotes. Preserve Windows backslashes.
+TOKEN = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|&&|\|\||[^\s'"();|&<]+|.""", re.S)
+HEAD = re.compile(r"[ \t]*head(?:[ \t]+(?:-\d+|-[nc][ \t]*\d+))?[ \t]*(?=$|[;|)\r\n]|&&)")
+HEREDOC = re.compile(r"""<<(-?)[ \t]*(['"]?)(\w+)\2(?=\s|$)""")
+
+
 def _split_command_segments(command: str) -> list[list[str]]:
-    """Split top-level shell segments without eating Windows backslashes; skip `#` comments."""
-    segments: list[list[str]] = []
-    tokens: list[str] = []
-    buf: list[str] = []
-    in_tok, quote = False, None
-    i, n = 0, len(command)
-
-    while i < n:
-        ch = command[i]
-        if quote is not None:
-            if quote == '"' and ch == "\\" and i + 1 < n and command[i + 1] in ('"', "\\"):
-                buf.append(command[i + 1])
-                i += 2
-            elif ch == quote:
-                quote = None
-                i += 1
-            else:
-                buf.append(ch)
-                i += 1
-        elif ch in ("'", '"'):
-            quote, in_tok = ch, True
-            i += 1
-        elif ch == "#" and not in_tok:
-            while i < n and command[i] not in ("\n", "\r"):
-                i += 1
-        elif ch.isspace() or ch in (";", "\n", "\r", "|") or (ch == "&" and i + 1 < n and command[i + 1] == "&"):
-            if in_tok:
-                tokens.append("".join(buf))
-                buf.clear()
-                in_tok = False
-            if ch in (";", "\n", "\r", "|", "&") and tokens:
-                segments.append(tokens)
+    segments, tokens, parts, docs = [], [], [], []
+    i = 0
+    while i < len(command):
+        if not parts and command[i] == "#":
+            i = command.find("\n", i)
+            if i < 0:
+                break
+        if command.startswith("<<", i) and (doc := HEREDOC.match(command, i)):
+            docs.append(("\t*" if doc[1] else "") + re.escape(doc[3]))
+            i = doc.end()
+            continue
+        match = TOKEN.match(command, i)
+        word, i = match[0], match.end()
+        if word in ("'", '"'):
+            raise ValueError("unclosed quote")
+        if word.startswith(("'", '"')):
+            parts.append(re.sub(r'\\(["\\])', r'\1', word[1:-1]) if word[0] == '"' else word[1:-1])
+        elif word.isspace() or word in (";", "|", "||", "&&", "(", ")"):
+            if parts:
+                tokens.append("".join(parts))
+                parts = []
+            if tokens and (not word.isspace() or word in "\r\n"):
+                if word != "|" or not HEAD.match(command, i):
+                    segments.append(tokens)
                 tokens = []
-            i += 2 if ch in ("|", "&") and i + 1 < n and command[i + 1] == ch else 1
+            if word == "\n" and docs:
+                for end in docs:
+                    stop = re.compile("^" + end + r"\r?$", re.M).search(command, i)
+                    i = stop.end() if stop else len(command)
+                docs = []
         else:
-            buf.append(ch)
-            in_tok = True
-            i += 1
-
-    if quote is not None:
-        raise ValueError("unclosed quote")
-    if in_tok:
-        tokens.append("".join(buf))
+            parts.append(word)
+    if parts:
+        tokens.append("".join(parts))
     if tokens:
         segments.append(tokens)
     return segments
@@ -128,13 +115,13 @@ def _build_deny_reason(repo_dir: str | None, opts: list[str], pos: list[str]) ->
             f"Blocked raw staged git diff. Use `{git_cmd} diff --cached --stat{ref_part}` "
             f"(or `{git_cmd} diff --cached{ref_part} -- <file>`); `safe_diff.py` compares HEAD vs working tree."
         )
-    if len(pos) == 1 and ".." in pos[0]:
+    if len(pos) == 1 and ".." in pos[0] and not _is_broad_pathspec(pos[0]):
         spec = _quote_arg(pos[0])
         return f"Blocked raw range git diff. Use `{safe_cmd} --base {spec}` or `git diff --stat {spec}`."
-    if len(pos) == 2:
+    if len(pos) == 2 and all(re.fullmatch(r"(?:HEAD[~^\d]*|[0-9a-fA-F]{7,64})", p) for p in pos):
         a, b = _quote_arg(pos[0]), _quote_arg(pos[1])
         return f"Blocked raw range git diff. Use `{safe_cmd} --base {a}..{b}` or `git diff --stat {a} {b}`."
-    if len(pos) == 1:
+    if pos:
         return f"Blocked raw git diff. Use `{safe_cmd}` (add `--base <ref>` for commits), `git diff --stat`, or `-- <file>`."
     return f"Blocked raw git diff. Use `{safe_cmd}` (or `--stat` / `--file <path> --lines A:B`), or `git diff --stat`."
 
@@ -142,6 +129,8 @@ def _build_deny_reason(repo_dir: str | None, opts: list[str], pos: list[str]) ->
 def _check_git_segment(tokens: list[str]) -> str | None:
     idx = 0
     while idx < len(tokens) and ENV_ASSIGN_RE.fullmatch(tokens[idx]):
+        idx += 1
+    if idx < len(tokens) and tokens[idx] == "time":
         idx += 1
     if idx < len(tokens) and tokens[idx] == "&":
         idx += 1  # PowerShell `& git ...`
@@ -165,28 +154,40 @@ def _check_git_segment(tokens: list[str]) -> str | None:
         else:
             idx += 2 if tok in GIT_GLOBAL_OPTS_WITH_ARG else 1
 
-    if idx >= len(tokens) or tokens[idx] != "diff":
+    if idx >= len(tokens) or tokens[idx] not in ("diff", "show", "log"):
         return None
-
-    diff_args = tokens[idx + 1 :]
-    dd_pos = diff_args.index("--") if "--" in diff_args else len(diff_args)
-    before_dd, paths_after_dd = diff_args[:dd_pos], diff_args[dd_pos + 1 :]
-    opts = [t for t in before_dd if t.startswith("-")]
-    pos = [t for t in before_dd if not t.startswith("-")]
-
-    # Accepted exception: explicit non-broad, non-glob pathspecs after `--`.
-    if paths_after_dd and not any(_is_broad_pathspec(p) for p in paths_after_dd):
+    verb, args = tokens[idx], tokens[idx + 1:]
+    dd = args.index("--") if "--" in args else len(args)
+    paths = args[dd + 1:]
+    opts = [t for t in args[:dd] if t.startswith("-")]
+    pos = [t for t in args[:dd] if not t.startswith("-")]
+    flags = {t.split("=", 1)[0] for t in opts}
+    patch = flags & PATCH_VETO_FLAGS
+    if any(re.fullmatch(r"-U\d+", t) for t in opts):
+        patch.add("-U")
+    if not patch and flags & (SAFE_SUMMARY_FLAGS | {"-s", "--no-patch"}):
         return None
-    has_summary = any(t.split("=", 1)[0] in SAFE_SUMMARY_FLAGS for t in opts)
-    has_patch = any(
-        t.split("=", 1)[0] in PATCH_VETO_FLAGS or (t.startswith("-U") and len(t) > 2 and t[2:].isdigit())
-        for t in opts
-    )
-    return None if (has_summary and not has_patch) else _build_deny_reason(repo_dir, opts, pos)
+    if verb == "log" and not patch.difference({"-a", "--text", "--full-index", "--no-quiet", "--ext-diff"}):
+        return None
+    if verb == "show" and pos and all(":" in p and ".." not in p for p in pos):
+        return None
+    # No disk probes: a filename is a heuristic, refs and directories can look alike.
+    def filename(p: str) -> bool:
+        name = posixpath.basename(p.replace("\\", "/"))
+        return not _is_broad_pathspec(p) and ".." not in p and (
+            bool(re.search(r"\.[\w-]+$", name)) or name in {"LICENSE", "Makefile", "Dockerfile", "README"})
+    if paths and not any(_is_broad_pathspec(p) for p in paths):
+        if (verb == "diff" and not pos) or all(filename(p) for p in paths):
+            return None
+    if verb != "diff":
+        return f"Blocked unbounded git {verb} patch. Use --stat without patch flags, or limit with -- <file>."
+    if dd == len(args) and pos and filename(pos[-1]) and ("/" in pos[-1] or "\\" in pos[-1]):
+        return None
+    return _build_deny_reason(repo_dir, opts, pos)
 
 
 def inspect_command(command: str) -> str | None:
-    """Return a deny reason if `command` runs a raw unbounded `git diff`, else None."""
+    """Return a deny reason if `command` requests an unbounded Git patch, else None."""
     if not isinstance(command, str) or not command.strip():
         return None
     return next((r for seg in _split_command_segments(command) if (r := _check_git_segment(seg))), None)
@@ -228,7 +229,7 @@ def _emit_decision(protocol: str, reason: str | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     protocol: str | None = None
     try:
-        parser = _FailOpenParser(description="Guard raw unbounded `git diff` commands.")
+        parser = _FailOpenParser(description="Guard raw unbounded Git patches.")
         parser.add_argument("--protocol", choices=VALID_PROTOCOLS)
         parser.add_argument("--check", metavar="CMD")
         args = parser.parse_args(argv)

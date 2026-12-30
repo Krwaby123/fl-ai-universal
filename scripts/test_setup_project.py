@@ -1440,6 +1440,7 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
                 self.assertIn("不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认", text)
                 if name.startswith(("global", "plugin")):
                     self.assertIn("项目规则优先", text)
+                    self.assertIn("核对 origin，仓址不明先问", text)
                     self.assertEqual(text.count("在开发仓拉取后重读并遵循其 `AI_SETUP.md`"), 1)
                     self.assertNotIn("本项目构建与测试命令", text)
                 else:
@@ -1463,6 +1464,46 @@ class LosslessUpdateTest(unittest.TestCase):
             tmpl = tmpl.replace("已获批准不再追问；", f"已获批准不再追问（{rule4_extra}）；")
         (src / "templates" / "AGENTS.md").write_text(tmpl, encoding="utf-8")
         return src
+
+    def test_runtime_switch_requires_separate_consent_and_exact_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            old = self._make_fake_source(base / "fixed release")
+            new = self._make_fake_source(base / "dev")
+            home, project = base / "home", base / "project"
+            (home / ".codex").mkdir(parents=True)
+            (home / ".gemini/config").mkdir(parents=True)
+            project.mkdir()
+            tools = ["codex", "antigravity"]
+            sp.setup_global(old, home, tools=tools)
+            rules = home / ".codex/AGENTS.md"
+            plugin = home / ".gemini/config/plugins/fl-ai-universal/rules/AGENTS.md"
+            agents = project / "AGENTS.md"
+            agents.write_text("# User\n", encoding="utf-8")
+            sp.setup_project(old, project, home_dir=home)
+            kwargs = dict(target_root=project, tools=tools)
+            files = (rules, plugin, agents)
+            before = [f.read_bytes() for f in files]
+            self.assertEqual("UP-TO-DATE", sp.update_managed(old, home, dry_run=True, **kwargs).status)
+            plan = sp.update_managed(new, home, dry_run=True, **kwargs)
+            self.assertEqual("NEEDS-CONFIRM", plan.status)
+            self.assertEqual({str(f) for f in files}, {a.path for a in plan.actions if a.op == "SWITCH-PENDING"})
+            for flag in (False, True):
+                with self.assertRaisesRegex(ValueError, "SOURCE-CHANGE"):
+                    sp.update_managed(new, home, expect_plan=plan.plan_digest, confirm_delete=flag, **kwargs)
+            with self.assertRaises(ValueError):
+                sp.update_managed(new, home, confirm_source_change=True, **kwargs)
+            with self.assertRaises(sp.StalePlanError):
+                sp.update_managed(new, home, confirm_source_change=True, expect_plan="0"*64, **kwargs)
+            sp.setup_global(new, home, tools=tools)
+            self.assertEqual(before, [f.read_bytes() for f in files])
+            for source in (new, old):
+                plan = sp.update_managed(source, home, dry_run=True, **kwargs)
+                result = sp.update_managed(source, home, expect_plan=plan.plan_digest, confirm_source_change=True, **kwargs)
+                self.assertEqual("CLEAN", result.status)
+                for f in files:
+                    self.assertIn(source.as_posix(), f.read_text(encoding="utf-8"))
+                self.assertTrue(agents.read_bytes().startswith(b"# User"))
 
     def test_appended_project_tracks_principle_from_selected_template(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -39,9 +39,13 @@ class StableTest(unittest.TestCase):
                 second = stable.publish(stable.ROOT, root, "release", new)
                 self.assertEqual(initial, rules.read_bytes())
                 for release in (second, first):
+                    previous = rules.read_bytes()
                     preview = sp.update_managed(release, home, dry_run=True)
-                    self.assertEqual("CLEAN", preview.status)
-                    sp.update_managed(release, home, expect_plan=preview.plan_digest)
+                    self.assertEqual("NEEDS-CONFIRM", preview.status)
+                    with self.assertRaisesRegex(ValueError, "SOURCE-CHANGE"):
+                        sp.update_managed(release, home, expect_plan=preview.plan_digest)
+                    self.assertEqual(previous, rules.read_bytes())
+                    sp.update_managed(release, home, expect_plan=preview.plan_digest, confirm_source_change=True)
                     self.assertIn(release.as_posix(), rules.read_text(encoding="utf-8"))
                     self.assertTrue((release / "scripts/guard_diff_hook.py").is_file())
                 changed = second / "multi-agent.md"
