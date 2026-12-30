@@ -28,6 +28,7 @@ python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
 - **防误用**：拒绝把本仓作为 `--target`；`--dry-run` 零落盘（不建锁目录）；拒绝经链接或 junction 越界；不擅自 `git init`；已删参数与缩写直接报错、零写入。
 - **全局装卸**：`--global` 只写本机已装客户端：Antigravity 独立插件、Codex、Claude Code、Gemini CLI，可用 `--global-tools antigravity,codex` 限定。`--remove-global` 只剥离校验通过的单个全局块，保留块外内容。自改、多块或无法核实的规则报 `SKIP`，Antigravity 规则有冲突时保留整个插件。旧版插件的完整规则文件须匹配官方原文才能删除。全量卸载会清除本机交接配置，不删历史交接文档，**不动手工注册的 Hook**。
 - **本机交接目录，可选**：`--handoff-dir <目录|default>` 写入 `~/.config/fl-ai-universal/handoff.json` 并安全建目录，`default` 即 `~/.fl-ai-handoff`；项目级永不把个人路径写进项目 `AGENTS.md`；独立执行 `--handoff-dir` / `--clear-handoff-dir` 以纯更新语义同步刷新已装全局规则，不新装未启用工具、不重建缺件、不覆盖自改块。
+- 修改或清除交接目录时，若本批规则需要切换运行目录，预览和执行均报 `SOURCE-CHANGE` 并在写入前停止。请核对原运行目录，勿为修改交接路径强行换版。`[HANDOFF-SYNC]` 仅列出预览中将更新或执行中已更新的规则，跳过项看 `[SKIP]`。写入中途遇到磁盘错误时，已写文件不会自动回滚，修复后按原范围重新预览。
 - **本机排除**：`--exclude-local-git` 可随安装或事后补配，仅向当前仓 `info/exclude` 追加 `/AGENTS.md`，忽略根目录整个未跟踪文件，含已有内容。linked worktree 共用该文件。Git 已忽略时不重复追加。若根文件已跟踪或被 `.gitignore` 明确要求纳入，跳过项目规则写入和本机排除。父仓子目录与坏 `.git` 仍跳过排除，不改团队 `.gitignore`。
 
 ```bash

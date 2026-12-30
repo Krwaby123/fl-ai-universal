@@ -1465,6 +1465,93 @@ class LosslessUpdateTest(unittest.TestCase):
         (src / "templates" / "AGENTS.md").write_text(tmpl, encoding="utf-8")
         return src
 
+    def test_handoff_source_conflict_stops_before_any_client_or_config_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            pin = self._make_fake_source(base / "fixed release")
+            home, old, new = base / "home", base / "old", base / "new"
+            (home / ".codex").mkdir(parents=True)
+            (home / ".gemini/config").mkdir(parents=True)
+            # A writable plugin comes first, the conflicting Codex block comes last.
+            sp.setup_global(REPO_ROOT, home, tools=["antigravity"], handoff_dir=str(old))
+            sp.setup_global(pin, home, tools=["codex"])
+            paths = [sp.get_handoff_config_path(home), home / ".codex/AGENTS.md",
+                     home / sp.ANTIGRAVITY_PLUGIN_REL_DIR / "rules/AGENTS.md"]
+            before = [p.read_bytes() for p in paths]
+            for source, conflict in ((REPO_ROOT, "Codex"), (pin, "Antigravity")):
+                for options in ({"handoff_dir": str(new)}, {"clear_handoff_dir": True}):
+                    for dry in (True, False):
+                        with self.subTest(source=source, options=options, dry=dry):
+                            with self.assertRaisesRegex(ValueError, conflict + ": SOURCE-CHANGE"):
+                                sp.configure_handoff_standalone(source, home, dry_run=dry, **options)
+                            self.assertFalse(new.exists())
+                            self.assertEqual(before, [p.read_bytes() for p in paths])
+
+            (home / ".claude").mkdir()
+            partial = []
+            with self.assertRaisesRegex(ValueError, "SOURCE-CHANGE"):
+                sp.setup_global(REPO_ROOT, home, tools=["claude", "codex"], handoff_dir=str(new),
+                                actions_out=partial)
+            self.assertFalse(partial)
+            self.assertFalse((home / ".claude/CLAUDE.md").exists())
+            self.assertFalse(new.exists())
+            self.assertEqual(before, [p.read_bytes() for p in paths])
+
+            project = base / "project"
+            project.mkdir()
+            sp.setup_project(pin, project, home_dir=home)
+            agents = project / "AGENTS.md"
+            initial = agents.read_bytes()
+            with self.assertRaisesRegex(ValueError, "SOURCE-CHANGE"):
+                sp.setup_project(REPO_ROOT, project, home_dir=home, clear_handoff_dir=True)
+            self.assertEqual(initial, agents.read_bytes())
+            self.assertEqual(before, [p.read_bytes() for p in paths])
+
+    def test_global_write_failure_reports_only_completed_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "home"
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir()
+            tools = ["codex", "claude"]
+            sp.setup_global(REPO_ROOT, home, tools=tools)
+            claude = home / ".claude/CLAUDE.md"
+            before = claude.read_bytes()
+            write = sp._atomic_write_bytes
+
+            def fail_second(path, data):
+                if path == claude:
+                    raise OSError("disk full")
+                write(path, data)
+
+            completed = []
+            with mock.patch.object(sp, "_atomic_write_bytes", side_effect=fail_second):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    sp.setup_global(REPO_ROOT, home, tools=tools, handoff_dir="default", actions_out=completed)
+            self.assertEqual([str(home / ".codex/AGENTS.md")], [a.path for a in completed if a.op == "UPDATE"])
+            self.assertEqual(before, claude.read_bytes())
+            _, _, synced = sp.configure_handoff_standalone(REPO_ROOT, home, handoff_dir="default")
+            self.assertEqual(["claude"], [s.tool_id for s in synced])
+
+    def test_handoff_sync_lists_only_changed_rule_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = base / "home"
+            (home / ".codex").mkdir(parents=True)
+            (home / ".claude").mkdir()
+            sp.setup_global(REPO_ROOT, home, tools=["codex", "claude"])
+            rules = home / ".codex/AGENTS.md"
+            custom = rules.read_bytes().replace(b"Git ", b"My Git ", 1)
+            rules.write_bytes(custom)
+            for options in ({"handoff_dir": str(base / "handoff")}, {"clear_handoff_dir": True}):
+                for dry, expected in ((True, ["claude"]), (False, ["claude"]), (False, [])):
+                    actions, _, synced = sp.configure_handoff_standalone(REPO_ROOT, home, dry_run=dry, **options)
+                    self.assertEqual(expected, [s.tool_id for s in synced])
+                    hints = sp.format_handoff_hints(home, actions=actions, synced_specs=synced, dry_run=dry)
+                    sync = [h for h in hints if "[HANDOFF-SYNC]" in h]
+                    self.assertEqual(len(expected), len(sync))
+                    self.assertNotIn("Codex", "".join(sync))
+                    self.assertEqual(custom, rules.read_bytes())
+
     def test_runtime_switch_requires_separate_consent_and_exact_plan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

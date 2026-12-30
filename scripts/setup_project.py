@@ -2202,42 +2202,27 @@ def configure_handoff_standalone(
     if not home_resolved.is_dir():
         raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
 
-    # Capture previous configured handoff path before mutating handoff.json so legacy blocks can replay cleanly.
-    try:
-        previous_handoff = load_handoff_config(home_resolved)
-    except (ValueError, OSError):
-        previous_handoff = None
-
     validated_handoff = _resolve_handoff_preflight(
         src,
         home_resolved,
         handoff_dir=handoff_dir,
         clear_handoff_dir=clear_handoff_dir,
     )
-    actions = _apply_handoff_config(
-        home_resolved,
-        validated_handoff=validated_handoff,
-        set_handoff=handoff_dir is not None,
-        clear_handoff_dir=clear_handoff_dir,
-        dry_run=dry_run,
-    )
     installed_tools = _detect_installed_global_tools(home_resolved)
-    synced_specs: list[GlobalToolSpec] = []
-    if installed_tools:
-        prev_candidates = [previous_handoff.as_posix()] if previous_handoff is not None else []
-        _, synced_specs = _setup_global_locked(
-            src,
-            home_resolved,
-            tools=installed_tools,
-            dry_run=dry_run,
-            portable=portable,
-            stamp=stamp,
-            actions_out=actions,
-            _effective_handoff_override=(True, validated_handoff),
-            _update_only=True,
-            _extra_handoff_candidates=prev_candidates,
+    if not installed_tools:
+        actions = _apply_handoff_config(
+            home_resolved, validated_handoff=validated_handoff, set_handoff=handoff_dir is not None,
+            clear_handoff_dir=clear_handoff_dir, dry_run=dry_run,
         )
-    return actions, validated_handoff, synced_specs
+        return actions, validated_handoff, []
+
+    actions, selected = _setup_global_locked(
+        src, home_resolved, tools=installed_tools, dry_run=dry_run, portable=portable, stamp=stamp,
+        handoff_dir=handoff_dir, clear_handoff_dir=clear_handoff_dir, _update_only=True,
+    )
+    updated = {Path(a.path) for a in actions if a.op == "UPDATE"}
+    synced = [spec for spec in selected if home_resolved / spec.rules_rel_path in updated]
+    return actions, validated_handoff, synced
 
 
 def _setup_global_locked(
@@ -2252,9 +2237,7 @@ def _setup_global_locked(
     handoff_dir: str | None = None,
     clear_handoff_dir: bool = False,
     actions_out: list[Action] | None = None,
-    _effective_handoff_override: tuple[bool, Path | None] | None = None,
     _update_only: bool = False,
-    _extra_handoff_candidates: list[str] | None = None,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
     """Install or update fl-ai-universal globally in detected AI tool directories."""
     if handoff_dir is not None and clear_handoff_dir:
@@ -2279,38 +2262,22 @@ def _setup_global_locked(
     except (ValueError, OSError):
         existing_handoff = None
 
-    has_handoff_mutation = (handoff_dir is not None or clear_handoff_dir) and _effective_handoff_override is None
-    if _effective_handoff_override is not None:
-        resolved_handoff = _effective_handoff_override[1]
-    else:
-        resolved_handoff = _resolve_handoff_preflight(
-            src, home_resolved, handoff_dir=handoff_dir, clear_handoff_dir=clear_handoff_dir
-        )
-
+    has_handoff_mutation = handoff_dir is not None or clear_handoff_dir
+    resolved_handoff = _resolve_handoff_preflight(
+        src, home_resolved, handoff_dir=handoff_dir, clear_handoff_dir=clear_handoff_dir
+    )
     selected_specs, skip_actions = _detect_global_tools(home_resolved, tools, for_remove=False)
-    actions = actions_out if actions_out is not None else []
-    actions.extend(skip_actions)
     validated = _preflight_global_specs(home_resolved, selected_specs)
-
-    if has_handoff_mutation:
-        actions.extend(
-            _apply_handoff_config(
-                home_resolved,
-                validated_handoff=resolved_handoff,
-                set_handoff=handoff_dir is not None,
-                clear_handoff_dir=clear_handoff_dir,
-                dry_run=dry_run,
-            )
-        )
-    if not validated:
-        return actions, selected_specs
+    # Evaluate all clients from the same snapshots before touching the directory,
+    # handoff.json, manifests or rules. Only report writes after they succeed.
+    actions: list[Action] = []
+    writes: dict[Path, bytes] = {}
 
     handoff_rule_ref = None if (portable or resolved_handoff is None) else resolved_handoff.as_posix()
     handoff_candidates: list[str] = []
     for cand in (
         resolved_handoff.as_posix() if resolved_handoff is not None else None,
         existing_handoff.as_posix() if existing_handoff is not None else None,
-        *(_extra_handoff_candidates or []),
     ):
         if cand and cand not in handoff_candidates:
             handoff_candidates.append(cand)
@@ -2358,14 +2325,12 @@ def _setup_global_locked(
                 if _update_only:
                     actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest absent (update-only does not recreate)"))
                 else:
-                    if not dry_run:
-                        _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
+                    writes[plugin_json_dst] = plugin_json_content.encode("utf-8")
                     actions.append(Action("CREATE", str(plugin_json_dst), "Created Antigravity global plugin manifest"))
             elif _is_official_antigravity_manifest(manifest_text):
                 actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest already up-to-date"))
             elif force and not _update_only:
-                if not dry_run:
-                    _atomic_write_bytes(plugin_json_dst, plugin_json_content.encode("utf-8"))
+                writes[plugin_json_dst] = plugin_json_content.encode("utf-8")
                 actions.append(Action("UPDATE", str(plugin_json_dst), "Updated Antigravity global plugin manifest"))
             else:
                 actions.append(Action("SKIP", str(plugin_json_dst), "Antigravity plugin manifest is customized (skipped)"))
@@ -2374,8 +2339,7 @@ def _setup_global_locked(
                 if _update_only:
                     actions.append(Action("SKIP", str(rules_dst), "Antigravity global universal rules absent (update-only does not recreate)"))
                 else:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
+                    writes[rules_dst] = plugin_rules_content.encode("utf-8")
                     actions.append(
                         Action("CREATE", str(rules_dst), f"Installed Antigravity global universal rules (source ref: {source_ref})")
                     )
@@ -2390,13 +2354,13 @@ def _setup_global_locked(
                     allow_multi_consolidate=(not _update_only),
                     explicit_portable=explicit_portable,
                 )
+                if has_handoff_mutation and op == "SWITCH-PENDING":
+                    raise ValueError(f"{spec.display_name}: {detail}. Run handoff configuration from the installed source.")
                 if op == "UPDATE" and updated_text is not None:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, updated_text.encode("utf-8"))
+                    writes[rules_dst] = updated_text.encode("utf-8")
                     actions.append(Action("UPDATE", str(rules_dst), detail))
                 elif force and not _update_only and ownership == "UNMANAGED_CONFLICT":
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, plugin_rules_content.encode("utf-8"))
+                    writes[rules_dst] = plugin_rules_content.encode("utf-8")
                     actions.append(Action("UPDATE", str(rules_dst), "Updated Antigravity global universal rules (--force)"))
                 else:
                     actions.append(Action("SKIP", str(rules_dst), detail))
@@ -2406,8 +2370,7 @@ def _setup_global_locked(
                 if _update_only:
                     actions.append(Action("SKIP", str(rules_dst), f"{spec.display_name} global rule file absent (update-only does not create)"))
                 else:
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
+                    writes[rules_dst] = (managed_block + "\n").encode("utf-8")
                     actions.append(
                         Action("CREATE", str(rules_dst), f"Created {spec.display_name} global rule file with managed {REPO_NAME} block")
                     )
@@ -2442,9 +2405,10 @@ def _setup_global_locked(
                         allow_multi_consolidate=(not _update_only),
                         explicit_portable=explicit_portable,
                     )
+                    if has_handoff_mutation and op == "SWITCH-PENDING":
+                        raise ValueError(f"{spec.display_name}: {detail}. Run handoff configuration from the installed source.")
                     if op == "UPDATE" and updated is not None:
-                        if not dry_run:
-                            _atomic_write_bytes(rules_dst, updated.encode("utf-8"))
+                        writes[rules_dst] = updated.encode("utf-8")
                         actions.append(Action("UPDATE", str(rules_dst), detail))
                     else:
                         actions.append(Action("SKIP", str(rules_dst), detail))
@@ -2453,8 +2417,7 @@ def _setup_global_locked(
                         Action("SKIP", str(rules_dst), f"No managed global {REPO_NAME} block in {spec.display_name} rules (update-only does not append)")
                     )
                 elif rules_text.strip() == "":
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, (managed_block + "\n").encode("utf-8"))
+                    writes[rules_dst] = (managed_block + "\n").encode("utf-8")
                     actions.append(
                         Action("APPEND", str(rules_dst), f"Added managed {REPO_NAME} global block to empty {spec.display_name} rule file")
                     )
@@ -2467,8 +2430,7 @@ def _setup_global_locked(
                         sep = "\n"
                     else:
                         sep = "\r\n\r\n" if "\r\n" in rules_text else "\n\n"
-                    if not dry_run:
-                        _atomic_write_bytes(rules_dst, f"{rules_text}{sep}{managed_block}\n".encode("utf-8"))
+                    writes[rules_dst] = f"{rules_text}{sep}{managed_block}\n".encode("utf-8")
                     actions.append(
                         Action(
                             "APPEND",
@@ -2489,7 +2451,19 @@ def _setup_global_locked(
                 )
             )
 
-    return actions, selected_specs
+    completed = actions_out if actions_out is not None else []
+    completed.extend(skip_actions)
+    if has_handoff_mutation:
+        completed.extend(_apply_handoff_config(
+            home_resolved, validated_handoff=resolved_handoff, set_handoff=handoff_dir is not None,
+            clear_handoff_dir=clear_handoff_dir, dry_run=dry_run,
+        ))
+    for action in actions:
+        path = Path(action.path)
+        if not dry_run and path in writes:
+            _atomic_write_bytes(path, writes[path])
+        completed.append(action)
+    return completed, selected_specs
 
 
 setup_global = _serialize_config_write(_setup_global_locked)
@@ -2774,12 +2748,12 @@ def format_handoff_hints(
     if synced_specs:
         names = ", ".join(f"{s.display_name} ({s.tool_id})" for s in synced_specs)
         verb = "将同步刷新" if dry_run else "已同步刷新"
-        hints.append(f"[HANDOFF-SYNC] {verb}本机已安装的全局规则（仅更新交接路径，不新装未启用工具）：{names}")
+        hints.append(f"[HANDOFF-SYNC] {verb}以下客户端的全局规则：{names}")
 
     if clear_handoff_dir:
         if dry_run:
             hints.append(
-                "[HANDOFF=PREVIEW-CLEAR] 确认去掉 --dry-run 后，将清除本机交接目录配置并同步清理已装全局规则中的交接路径（绝不删除你的历史交接文件夹与文档）。"
+                "[HANDOFF=PREVIEW-CLEAR] 确认去掉 --dry-run 后，将清除本机交接目录配置（绝不删除你的历史交接文件夹与文档）。"
             )
         else:
             hints.append(
@@ -3531,6 +3505,8 @@ def setup_project(
                 allow_markerless_official=False,
                 explicit_portable=(True if portable else None),
             )
+            if has_handoff_mutation and op == "SWITCH-PENDING":
+                raise ValueError(f"{detail}. Run handoff configuration from the installed source.")
             if op == "UPDATE" and updated_text is not None:
                 if not dry_run:
                     _atomic_write_bytes(agents_dst, updated_text.encode("utf-8"))
