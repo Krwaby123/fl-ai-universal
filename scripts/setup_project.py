@@ -514,7 +514,7 @@ def build_global_rules_body(
     source_ref: str,
     *,
     handoff_dir: str | None = None,
-    handoff_style: str = "aad18f0",
+    handoff_style: str | None = None,
 ) -> str:
     """Derive global user-level rules from AGENTS.md with project-overrides-global precedence."""
     safe_diff_ref = _format_cmd_path(f"{source_ref}/scripts/safe_diff.py")
@@ -525,6 +525,13 @@ def build_global_rules_body(
         if raw_line.startswith("# ") or raw_line.startswith("> "):
             continue
         if raw_line.startswith(RULE6_PREFIX):
+            # Legacy renderers pass an explicit style for byte-exact recognition.
+            if handoff_style is None:
+                lines.append(
+                    "6. **项目规则优先**：构建、测试、协作及冲突以项目 `AGENTS.md` 或 `README.md` 为准。"
+                    "拉取、升级或同步 `fl-ai-universal` 时，在开发仓拉取后重读并遵循其 `AI_SETUP.md`。"
+                )
+                continue
             lines.append(
                 "6. **项目规则优先**：具体项目的构建/测试命令及特殊协作流程以项目内 `AGENTS.md` 或 `README.md` 为准；"
                 "若项目明确约定与本全局底线冲突，以项目规则为准。"

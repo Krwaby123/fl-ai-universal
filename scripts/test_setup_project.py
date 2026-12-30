@@ -1440,8 +1440,10 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
                 self.assertIn("不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认", text)
                 if name.startswith(("global", "plugin")):
                     self.assertIn("项目规则优先", text)
+                    self.assertEqual(text.count("在开发仓拉取后重读并遵循其 `AI_SETUP.md`"), 1)
                     self.assertNotIn("本项目构建与测试命令", text)
                 else:
+                    self.assertNotIn("AI_SETUP.md", text)
                     self.assertIn("本项目构建与测试命令", text)
                 if name.endswith("_handoff"):
                     self.assertIn(self.HANDOFF_DIR, text)
