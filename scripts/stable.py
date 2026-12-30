@@ -56,6 +56,9 @@ def publish(source: Path, root: Path, ref: str, expected: str | None) -> Path:
                 name = entry.relative_to(dst).as_posix()
                 if name in ("scripts", "templates"):
                     continue
+                if name == "scripts/__pycache__":
+                    raise ValueError("Unexpected release entry: scripts/__pycache__. "
+                                     "Use a clean release root and run tests with python -B.")
                 if name not in files or entry.is_symlink() or not entry.is_file():
                     raise ValueError(f"Unexpected release entry: {entry}")
         if any((dst / name).read_bytes() != data for name, data in files.items()):

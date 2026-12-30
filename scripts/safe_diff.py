@@ -200,6 +200,8 @@ def load_config(repo_root: Path | None) -> Config:
     if repo_root is not None:
         candidates.append(repo_root / ".agents" / "safe_diff.json")
     for layer, path in enumerate(candidates):
+        if layer and repo_root is not None and _unsafe_below(repo_root, path):
+            continue
         if not path.is_file():
             continue
         try:
@@ -240,13 +242,24 @@ def run_git(
         "core.quotepath=false",
         *args,
     ]
-    kwargs: dict = {"cwd": str(repo_root), "capture_output": True, "check": False, "timeout": timeout}
-    if input_bytes is not None:
-        kwargs["input"] = input_bytes
+    kwargs: dict = {"cwd": str(repo_root), "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
     if text:
         kwargs.update(text=True, encoding="utf-8", errors="replace")
     try:
-        return subprocess.run(cmd, **kwargs)
+        if os.name != "nt":
+            return subprocess.run(cmd, input=input_bytes, timeout=timeout, **kwargs)
+
+        # On Windows run() drains pipes without a deadline after killing Git.
+        # A fetch can inherit both pipes. Let communicate's reader threads close
+        # them instead of waiting for EOF again in run() or Popen.__exit__().
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if input_bytes is not None else None, **kwargs)
+        try:
+            stdout, stderr = proc.communicate(input_bytes, timeout=timeout)
+        except BaseException:
+            proc.kill()
+            proc.wait(timeout=1)
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     except FileNotFoundError as exc:
         raise GitCommandError("git executable not found on PATH") from exc
     except subprocess.TimeoutExpired as exc:
@@ -373,7 +386,7 @@ def find_git_root(start_dir: Path) -> Path | None:
     return res.repo_root if res.status == "OK" else None
 
 
-def _check_unsafe_entry(path_or_entry) -> str | None:
+def _check_unsafe_entry(path_or_entry, *, allow_missing: bool = False) -> str | None:
     """Return a skip reason for symlinks/junctions/offline placeholders, else None."""
     try:
         if isinstance(path_or_entry, os.DirEntry):
@@ -384,6 +397,8 @@ def _check_unsafe_entry(path_or_entry) -> str | None:
             if Path(path_or_entry).is_symlink():
                 return "SYMLINK"
             st = os.stat(path_or_entry, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None if allow_missing else "UNREADABLE"
     except OSError:
         return "UNREADABLE"
     attrs = getattr(st, "st_file_attributes", 0) or 0
@@ -395,6 +410,23 @@ def _check_unsafe_entry(path_or_entry) -> str | None:
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
     ):
         return "OFFLINE"
+    return None
+
+
+def _unsafe_below(root: Path, path: Path, *, allow_missing: bool = False) -> str | None:
+    """Check each component before following it. Deleted Git paths can be absent."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return "OUTSIDE-ROOT"
+    if ".." in relative.parts:
+        return "OUTSIDE-ROOT"
+    current = root
+    for part in relative.parts:
+        current = current / part
+        reason = _check_unsafe_entry(current, allow_missing=allow_missing)
+        if reason:
+            return reason
     return None
 
 
@@ -680,7 +712,7 @@ def expand_untracked_dir(
             return [ChangeEntry(path=clean_dir + "/", status="??", skip_reason=noise)]
 
     abs_dir = repo_root / clean_dir
-    unsafe = _check_unsafe_entry(abs_dir)
+    unsafe = _unsafe_below(repo_root, abs_dir)
     if unsafe:
         scan_state.partial = True
         return [ChangeEntry(path=clean_dir + "/", status="??", skip_reason=f"[SKIPPED/{unsafe}]")]
@@ -993,7 +1025,8 @@ def enrich_entries(
                 e.skip_reason = "BINARY"
             elif Path(e.path).suffix.lower() in LARGE_DATA_EXTS:
                 try:
-                    size = (repo_root / e.path).stat().st_size
+                    path = repo_root / e.path
+                    size = None if _unsafe_below(repo_root, path) else path.stat().st_size
                 except OSError:
                     size = None
                 if size is not None and size > cfg.large_data_bytes:
@@ -1005,11 +1038,15 @@ def enrich_entries(
     return enriched
 
 
-def get_tracked_diff(repo_root: Path, rel_path: str, base_spec: str | None) -> str:
+def get_tracked_diff(
+    repo_root: Path, rel_path: str, base_spec: str | None, renamed_from: str | None = None,
+) -> str:
     # A filename from Git's manifest is a literal, even when it contains brackets or wildcards.
+    # Limiting the pathspec to the destination turns a rename into a whole-file addition.
+    paths = [renamed_from, rel_path] if renamed_from else [rel_path]
     args = [
         "--literal-pathspecs", "diff", base_spec or "HEAD", "-U3", "--no-color",
-        "--no-ext-diff", "--no-textconv", "--", rel_path,
+        "--no-ext-diff", "--no-textconv", "--", *paths,
     ]
     res = run_git(repo_root, args, text=False)
     if res.returncode != 0:
@@ -1200,18 +1237,20 @@ def render_tracked_diff_section(
         full, stub = render_untracked_or_new_section(repo_root, entry, cfg, repo_arg)
         return full, stub, None
 
-    raw_diff = get_tracked_diff(repo_root, entry.path, base_spec)
+    renamed_from = entry.orig_path if entry.status == "R" else None
+    raw_diff = get_tracked_diff(repo_root, entry.path, base_spec, renamed_from)
     if not raw_diff.strip():
         return None, None, "NO-DIFF"
 
     diff_lines = raw_diff.splitlines(keepends=True)
     stat_tag = _format_stat_tag(entry) + _crlf_tag(diff_lines)
     headers, total_hunks = extract_hunk_headers(raw_diff)
-    first_line_hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
-    # --lines always reads disk and cannot reproduce a historical comparison.
+    # --lines reads disk and cannot reproduce history or the old side of a rename.
+    keep_diff = base_spec is not None or renamed_from is not None
+    first_line_hint = None if keep_diff else _extract_first_new_line_range(headers, cfg.max_file_lines)
     drill = build_drill_cmd(
         entry.path, first_line_hint, repo_arg, base_spec=base_spec, include_deleted=include_deleted,
-        diff_lines=len(diff_lines) if base_spec and len(diff_lines) > cfg.max_file_lines else None,
+        diff_lines=len(diff_lines) if keep_diff and len(diff_lines) > cfg.max_file_lines else None,
     )
 
     hunk_block = "\n".join(f"  {h}" for h in headers)
@@ -1292,6 +1331,22 @@ def parse_line_range(spec: str) -> tuple[int, int]:
     return start, end
 
 
+def _relative_file_path(root: Path, path: Path) -> Path | None:
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    if ".." in path.parts:
+        return None
+    # Aliases above the root may change the number of components. Stop at the
+    # first matching directory so _unsafe_below sees the entire original suffix.
+    for parent in reversed(path.parents):
+        try:
+            if parent.samefile(root):
+                return path.relative_to(parent)
+        except OSError:
+            return None
+    return None
+
+
 def handle_single_file_mode(
     target_dir: Path,
     repo_root: Path | None,
@@ -1304,20 +1359,30 @@ def handle_single_file_mode(
 ) -> tuple[int, str]:
     root = repo_root if repo_root is not None else target_dir
     candidate = Path(file_arg)
-    if candidate.is_absolute():
-        abs_path = candidate
-        try:
-            rel_path = normalize_rel_path(str(abs_path.relative_to(root)))
-        except ValueError:
-            rel_path = str(abs_path)
-    else:
-        rel_path = normalize_rel_path(file_arg)
-        relative = Path(rel_path)
-        if relative.anchor or ".." in relative.parts:
-            return 2, f"[ERROR] Expected a path relative to the target directory: {file_arg}\n"
-        abs_path = root / rel_path
-        if not abs_path.exists() and (target_dir / rel_path).exists():
-            abs_path = target_dir / rel_path
+    absolute = candidate.is_absolute()
+    if absolute:
+        candidate = _relative_file_path(root, candidate)
+        if candidate is None:
+            return 2, f"[ERROR] File is outside the target directory: {file_arg}\n"
+    if candidate.anchor or ".." in candidate.parts:
+        return 2, f"[ERROR] Expected a path relative to the target directory: {file_arg}\n"
+
+    abs_path = root / candidate
+    unsafe = _unsafe_below(root, abs_path, allow_missing=True)
+    # Only a validated commit range can supply a patch without the worktree.
+    history_only = repo_root is not None and lines_arg is None and base_spec is not None and ".." in base_spec
+    if unsafe and not (history_only and unsafe in ("SYMLINK", "REPARSE-POINT", "OFFLINE")):
+        return 2, f"[ERROR] Unsafe file path [{unsafe}]: {file_arg}\n"
+    # Only disk reads fall back to the --repo subdirectory. A missing root-relative
+    # file can still have a deletion diff even when a same-named file exists there.
+    if lines_arg and not absolute and target_dir != root and not abs_path.exists():
+        fallback = target_dir / candidate
+        unsafe = _unsafe_below(root, fallback, allow_missing=True)
+        if unsafe:
+            return 2, f"[ERROR] Unsafe file path [{unsafe}]: {file_arg}\n"
+        if fallback.exists():
+            abs_path = fallback
+    rel_path = abs_path.relative_to(root).as_posix()
 
     # Explicit --lines always does safe bounded file reading (works in Git & non-Git dirs).
     if lines_arg is not None:
@@ -1362,14 +1427,35 @@ def handle_single_file_mode(
 
     # Without --lines: if inside a Git repo and the file has a tracked diff, show its diff first.
     if repo_root is not None and (base_spec is not None or has_git_head(repo_root)):
+        # Keep ordinary patches independent of failures elsewhere in the repo.
         diff_text = get_tracked_diff(repo_root, rel_path, base_spec)
+        renamed_from = None
+        warning = ""
+        if diff_text.partition("\n")[2].startswith("new file mode "):
+            try:
+                changes = collect_base_range_entries(repo_root, base_spec or "HEAD")
+                entry = next((e for e in changes if e.path == rel_path), None)
+                if entry is None or (entry.status == "R" and not entry.orig_path):
+                    raise GitCommandError("destination missing from name-status")
+                if entry.status == "R":
+                    patch = get_tracked_diff(repo_root, rel_path, base_spec, entry.orig_path)
+                    if not patch.strip():
+                        raise GitCommandError("empty rename patch")
+                    diff_text = patch
+                    renamed_from = entry.orig_path
+            except GitCommandError:
+                warning = "[UNVERIFIED] Rename source unknown. Showing destination-only patch.\n"
         if not diff_text.strip() and base_spec is not None:
             # Explicit --base with zero changes: never fall back to reading the on-disk file.
             return 0, f"=== DIFF {rel_path} (base={base_spec}) [NO-CHANGES] ===\n"
         if diff_text.strip():
             diff_lines = diff_text.splitlines(keepends=True)
             eol_tag = _crlf_tag(diff_lines)
-            if not include_deleted and not abs_path.exists():
+            # A type change emits a deletion AND an addition for the same path.
+            # Never follow an unsafe worktree path to classify a historical deletion.
+            deleted_only = "\ndeleted file mode " in diff_text and "\nnew file mode " not in diff_text
+            if (not include_deleted and not renamed_from and not warning
+                    and (deleted_only if unsafe else not abs_path.exists())):
                 return 0, cap_utf8_output(
                     f"=== D {rel_path} ({len(diff_lines)} diff lines) [DELETED; pass --include-deleted to view] ===\n",
                     cfg.max_bytes,
@@ -1383,25 +1469,23 @@ def handle_single_file_mode(
                 ]
                 if total_hunks > len(headers):
                     out_lines.append(f"  ... (+{total_hunks - len(headers)} more hunks)")
-                if base_spec is None:
+                if base_spec is None and not renamed_from:
                     hint = _extract_first_new_line_range(headers, cfg.max_file_lines)
                     out_lines.append(f"Drill-down file lines: {build_drill_cmd(rel_path, hint, repo_arg)}")
                 drill = build_drill_cmd(
                     rel_path, repo_arg=repo_arg, base_spec=base_spec, include_deleted=include_deleted,
                     diff_lines=len(diff_lines),
                 )
-                out_lines.append(("Raise cap: " if base_spec else "Or raise cap: ") + drill)
+                out_lines.append(("Raise cap: " if base_spec or renamed_from else "Or raise cap: ") + drill)
                 preview = "\n".join(out_lines) + "\n" + _hunk_samples(diff_lines)
-                return 0, cap_utf8_output(preview, cfg.max_bytes)
+                return 0, cap_utf8_output(warning + preview, cfg.max_bytes)
             body = diff_text.rstrip("\r\n")  # keep trailing spaces on the last diff line
             return 0, cap_utf8_output(
-                f"=== DIFF {rel_path}{eol_tag} ===\n{body}\n",
+                f"{warning}=== DIFF {rel_path}{eol_tag} ===\n{body}\n",
                 cfg.max_bytes,
             )
 
-    # Fallback: safe preview of file on disk (e.g., untracked file or non-git directory).
-    if not abs_path.is_file():
-        return 2, f"[ERROR] File not found and no Git diff available: {file_arg}\n"
+    # Explicit range mode checks the selected disk path, including a subdirectory fallback.
     return handle_single_file_mode(
         target_dir,
         repo_root,
@@ -1520,17 +1604,23 @@ def build_report(
             break
         try:
             if e.status == "??" or (base_spec is None and not has_head_commit):
-                e.file_size, e.is_binary, e.line_count, e.line_count_capped = inspect_disk_file(repo_root / e.path)
-                if e.is_binary:
-                    e.skip_reason = "BINARY"
+                path = repo_root / e.path
+                unsafe = _unsafe_below(repo_root, path)
+                if unsafe:
+                    e.skip_reason = f"SKIPPED/{unsafe}"
                 else:
-                    full, stub = render_untracked_or_new_section(repo_root, e, cfg, repo_arg)
+                    e.file_size, e.is_binary, e.line_count, e.line_count_capped = inspect_disk_file(path)
+                    if e.is_binary:
+                        e.skip_reason = "BINARY"
+                    else:
+                        full, stub = render_untracked_or_new_section(repo_root, e, cfg, repo_arg)
             else:
                 full, stub, e.skip_reason = render_tracked_diff_section(
                     repo_root, e, base_spec, cfg, repo_arg, has_head_commit, include_deleted
                 )
         except (GitCommandError, OSError) as exc:
             e.skip_reason = "DIFF-FAILED" if isinstance(exc, GitCommandError) else "READ-FAILED"
+        if e.skip_reason not in (None, "BINARY", "NO-DIFF"):
             scan_state.partial = True
             prefix = prefix.replace("Scan=COMPLETE", "Scan=PARTIAL", 1)
         updated = format_manifest_line(e)

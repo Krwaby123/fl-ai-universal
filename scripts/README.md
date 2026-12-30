@@ -53,7 +53,7 @@ python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff   # �
 - **核对覆盖范围**。Git 报告中 `[COVERAGE]` 按清单项统计正文完整、部分展示和未展示的数量。`--stat` 只列清单。清单超限按 `[MANIFEST TRUNCATED]` 提示补全，正文放不下时停止逐文件取补丁，按 `[BUDGET REACHED]` 补查。`Scan=COMPLETE` 不保证看完正文。
 - **局部失败**。`[UNVERIFIED]` 表示不能确认扫描结果，未通过忽略规则核对的文件不会展开。`DIFF-FAILED` 或 `READ-FAILED` 表示单项失败。有可核实内容时保留并标 `Scan=PARTIAL`。无法核验忽略规则且无可信条目时返回错误。排除访问问题后重查。
 - **暂存范围**：默认清单和 `--stat` 保留 Git 双列状态，左列为暂存区，右列为工作区。`MM` 表示两边都有修改。看到 `[STAGED]` 时，即使显示 `[NO-DIFF]` 也要单独核对暂存内容。先在目标仓运行 `git diff --cached --stat`，再用 `git diff --cached -- <文件>` 逐个检查。
-- **未跟踪目录**：在扫描预算内展开目录，先由 Git 核对忽略规则，再统计和预览文件。`--no-filter` 只关脚本自身的过滤。显式指定 `--file` 时仍可读取磁盘文件。
+- **未跟踪目录**：在扫描预算内展开目录，先由 Git 核对忽略规则，再统计和预览文件。`--no-filter` 只关脚本自身的过滤。`--file` 可用绝对或相对路径，磁盘预览限 Git 仓根目录内（非 Git 时限 `--repo` 目录内），跳过链接、联接点和离线占位文件。
 - **查看差异**：按源码 → 配置/SQL → 测试 → 文档排序，保留 Git 报告的空白和换行变化。`[CRLF -0/+3]` 表示删行中有 0 行、新增行中有 3 行使用 CRLF。单文件差异超 150 行时，预算允许就抽取首、中、尾修改块的增删行，标记 `[SAMPLE: …]`。抽样或新文件超 6 KB 时按提示补看。`--file --lines` 读取当前磁盘文件。审历史差异请保留 `--base`，按需提高 `--max-file-lines` 或 `--max-bytes`。
 - **非 Git 降级**：无 `.git` 或未装 `git` 时切 `Mode=NON-GIT`，只读元数据；扫描上限 2,000 项 / 深度 8 / 5s，跳过链接与离线云占位；坏 `.git` 退出 `2`，不误报 Clean。
 - **只读边界**：借 `--no-optional-locks` 等参数保证普通仓不刷新 `.git/index`；**不覆盖 partial clone 按需拉取与 `filter.*.clean` 外部过滤器**。默认比较 `HEAD` 与工作树，只看暂存区用 `git diff --cached --stat`。

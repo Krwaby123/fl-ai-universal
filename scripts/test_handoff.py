@@ -1010,7 +1010,7 @@ class HandoffTest(unittest.TestCase):
 
         # These details belong to the required reading, not to every forwarded card.
         rules = (REPO_ROOT / "multi-agent.md").read_text(encoding="utf-8").split("## 四、")[0]
-        for token in ("TRUNCATED", "Omitted", "OUTPUT CAPPED", "Drill-down", "Mode=GIT", "Scan=COMPLETE",
+        for token in ("[COVERAGE]", "OUTPUT CAPPED", "--max-bytes", "--max-file-lines", "Mode=GIT", "Scan=COMPLETE",
                       "缺什么证据", "为何拿不到", "补到什么结果", "其他模型点头无效", "不得降为备注",
                       "不在中途弹窗提问", "新发现或建议同时写进下一棒短卡"):
             self.assertIn(token, rules)

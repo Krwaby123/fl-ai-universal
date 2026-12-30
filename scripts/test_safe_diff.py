@@ -7,8 +7,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +42,45 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     with redirect_stdout(out), redirect_stderr(err):
         code = safe_diff.main(argv)
     return code, out.getvalue(), err.getvalue()
+
+
+@contextmanager
+def _timeout_repo():
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        repo = Path(tmp.name)
+        _init_repo(repo)
+        yield repo
+    finally:
+        # A surviving Git child can hold its working directory open on Windows.
+        # Wait only during teardown, outside the timeout assertions.
+        deadline = time.monotonic() + 12
+        while True:
+            try:
+                tmp.cleanup()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+
+def _make_link(src_link: Path, dst_target: Path) -> bool:
+    if sys.platform.startswith("win"):
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(src_link), str(dst_target)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True
+    if hasattr(os, "symlink"):
+        try:
+            os.symlink(dst_target, src_link, target_is_directory=True)
+            return True
+        except (OSError, NotImplementedError):
+            return False
+    return False
 
 
 class SafeDiffTests(unittest.TestCase):
@@ -177,10 +217,10 @@ class SafeDiffTests(unittest.TestCase):
             (repo / "local/settings.txt").write_bytes(b"UNVERIFIED_VALUE")
             real = safe_diff.get_tracked_diff
 
-            def timeout(root, path, base):
+            def timeout(root, path, base, renamed_from=None):
                 if path == "a.py":
                     raise safe_diff.GitCommandError("timeout")
-                return real(root, path, base)
+                return real(root, path, base, renamed_from)
 
             with mock.patch.object(safe_diff, "_filter_expanded_untracked",
                                    side_effect=safe_diff.GitCommandError("unverified")), \
@@ -327,6 +367,147 @@ class SafeDiffTests(unittest.TestCase):
             code, out, err = _run_cli(["--repo", tmp])
             self.assertEqual(0, code, err)
             self.assertEqual(1, out.count("+unrelated page"))
+
+    def test_git_timeout_allows_child_to_finish(self) -> None:
+        with _timeout_repo() as repo:
+            marker = repo / "finished"
+            start = time.monotonic()
+            with self.assertRaisesRegex(safe_diff.GitCommandError, "timed out"):
+                safe_diff.run_git(repo, ["-c", "alias.slow=!sleep 5; echo done > finished", "slow"], timeout=2)
+            self.assertLess(time.monotonic() - start, 4)
+            self.assertFalse(marker.exists())
+            deadline = time.monotonic() + 7
+            while time.monotonic() < deadline and not (marker.exists() and marker.stat().st_size):
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "Git's child was stopped before finishing")
+            self.assertEqual("done", marker.read_text(encoding="utf-8").strip())
+
+    def test_git_timeout_with_inherited_pipes_keeps_destination_patch(self) -> None:
+        with _timeout_repo() as repo:
+            _git(repo, "commit", "--allow-empty", "-m", "base")
+            (repo / "new.txt").write_bytes(b"visible evidence\n")
+            _git(repo, "add", "new.txt")
+            expected = _git(repo, "diff", "HEAD", "--", "new.txt").stdout
+            run = safe_diff.run_git
+            elapsed = []
+
+            def slow_lookup(root, args, **kwargs):
+                if "--name-status" not in args:
+                    return run(root, args, **kwargs)
+                start = time.monotonic()
+                try:
+                    return run(root, ["-c", "alias.slow=!sleep 8", "slow"], timeout=1)
+                except safe_diff.GitCommandError as exc:
+                    elapsed.append(time.monotonic() - start)
+                    self.assertIn("timed out", str(exc))
+                    raise
+
+            with mock.patch.object(safe_diff, "run_git", side_effect=slow_lookup):
+                code, out, err = _run_cli(["--repo", str(repo), "--file", "new.txt"])
+            self.assertEqual(0, code, err)
+            self.assertIn(expected, out)
+            self.assertIn("[UNVERIFIED] Rename source", out)
+            self.assertEqual(1, len(elapsed))
+            self.assertLess(elapsed[0], 5, "waited for a descendant to close the Git pipes")
+
+    def test_single_file_survives_unrelated_name_status_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "good.py").write_bytes(b"value = 1\n")
+            (repo / "old.txt").write_bytes(b"unchanged\n" * 20)
+            _git(repo, "add", "good.py", "old.txt")
+            _git(repo, "commit", "-m", "base")
+            (repo / "good.py").write_bytes(b"value = 2\n")
+            _git(repo, "mv", "old.txt", "new.txt")
+            for base in (None, "HEAD~1..HEAD"):
+                if base:
+                    _git(repo, "commit", "-am", "rename and edit")
+                args = ["--repo", tmp] + (["--base", base] if base else [])
+                with mock.patch.object(safe_diff, "collect_base_range_entries",
+                                       side_effect=safe_diff.GitCommandError("git diff timed out")) as names:
+                    for file in ("good.py", "new.txt"):
+                        with self.subTest(base=base, file=file):
+                            expected = _git(repo, "diff", base or "HEAD", "--", file).stdout
+                            code, out, err = _run_cli([*args, "--file", file])
+                            self.assertEqual(0, code, err)
+                            self.assertIn(expected, out)
+                            if file == "good.py":
+                                names.assert_not_called()
+                                self.assertNotIn("UNVERIFIED", out)
+                            else:
+                                names.assert_called_once()
+                                self.assertIn("[UNVERIFIED] Rename source", out)
+                                code, out, err = _run_cli([*args, "--file", file, "--max-file-lines", "10"])
+                                self.assertEqual(0, code, err)
+                                self.assertIn("[UNVERIFIED] Rename source", out)
+                                self.assertIn("[TRUNCATED:", out)
+
+    def test_rename_edits_match_git_in_overview_file_and_drill_down(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            old, new = "old [id].txt", "new [id].txt"
+            tail = b"".join(f"unchanged line {i}\n".encode() for i in range(18))
+            (repo / old).write_bytes(b"old one\nold two\nold three\n" + tail)
+            _git(repo, "add", old)
+            _git(repo, "commit", "-m", "original")
+            _git(repo, "mv", old, new)
+            (repo / new).write_bytes(b"new one\nnew two\nnew three\nnew four\n" + tail)
+
+            for base in (None, "HEAD", "HEAD~1..HEAD"):
+                if base == "HEAD":
+                    _git(repo, "add", new)
+                elif base:
+                    _git(repo, "commit", "-m", "rename and edit")
+                    (repo / new).unlink()  # The historical destination need not still exist.
+                else:
+                    self.assertTrue(_git(repo, "status", "--porcelain").stdout.startswith("RM "))
+                scope = base or "HEAD"
+                paths = ("--", old, new)
+                stats = _git(repo, "--literal-pathspecs", "diff", scope, "--numstat", *paths).stdout
+                self.assertEqual(f"4\t3\t{old} => {new}\n", stats)
+                patch = _git(repo, "--literal-pathspecs", "diff", scope, "-U3", "--no-color", *paths).stdout
+                self.assertIn(f"rename from {old}\nrename to {new}\n", patch)
+                self.assertIn("-old one\n-old two\n-old three\n+new one\n+new two\n+new three\n+new four", patch)
+                args = ["--repo", tmp] + (["--base", base] if base else [])
+                for flags in ([], ["--file", new]):
+                    with self.subTest(scope=base, flags=flags):
+                        code, out, err = _run_cli([*args, *flags])
+                        self.assertEqual(0, code, err)
+                        self.assertNotIn("--- /dev/null", out)
+                        self.assertIn(patch, out)
+                        if not flags:
+                            self.assertIn("full=1 partial=0 not-shown=0", out)
+                            self.assertIn("(+4/-3)", out)
+                if base != "HEAD":
+                    with self.subTest(truncated=base):
+                        code, out, err = _run_cli([*args, "--max-file-lines", "10"])
+                        self.assertEqual(0, code, err)
+                        self.assertIn("full=0 partial=1 not-shown=0", out)
+                        self.assertNotIn("--lines", out)
+                        prefix = f"--base {base} " if base else ""
+                        self.assertIn(f'{prefix}--file "{new}" --max-file-lines {len(patch.splitlines())}', out)
+
+    def test_pure_rename_is_metadata_only_and_addition_stays_new(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "before.txt").write_bytes(b"unchanged body\n")
+            _git(repo, "add", "before.txt")
+            _git(repo, "commit", "-m", "original")
+            _git(repo, "mv", "before.txt", "after.txt")
+            (repo / "extra.txt").write_bytes(b"brand new\n")
+            _git(repo, "add", "extra.txt")
+            for flags in ([], ["--file", "after.txt"]):
+                with self.subTest(flags=flags):
+                    code, out, err = _run_cli(["--repo", tmp, *flags])
+                    self.assertEqual(0, code, err)
+                    self.assertIn("rename from before.txt\nrename to after.txt", out)
+                    self.assertNotIn("unchanged body", out)
+                    self.assertEqual(0 if flags else 1, out.count("--- /dev/null"))
+                    if not flags:
+                        self.assertIn("+brand new", out)
 
     def test_crlf_only_changes_are_counted_and_visible_even_in_truncated_diffs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -476,6 +657,17 @@ class SafeDiffTests(unittest.TestCase):
             self.assertIn("legacy.py", out2)
             self.assertIn("Hunks:", out2)
 
+            sub = repo / "sub"
+            sub.mkdir()
+            (sub / old_file.name).write_bytes(b"unrelated\n")
+            args = ["--repo", str(sub), "--file", old_file.name]
+            code, out, err = _run_cli([*args, "--include-deleted"])
+            self.assertEqual(0, code, err)
+            self.assertIn("Hunks:", out)
+            code, out, err = _run_cli([*args, "--lines", "1:1"])
+            self.assertEqual(0, code, err)
+            self.assertIn("unrelated", out)
+
     def test_noise_filters_and_untracked_dir_collapse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -555,6 +747,141 @@ class SafeDiffTests(unittest.TestCase):
             self.assertIn("中文目录/示例脚本.py", out)
             self.assertNotIn("\\344", out)
             self.assertIn("+value = 2", out)
+
+    def test_file_previews_stay_inside_git_and_non_git_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            outside = base / "outside.txt"
+            outside.write_bytes(b"external fixture\n")
+            for name in ("plain", "git"):
+                root = base / name
+                root.mkdir()
+                if name == "git":
+                    _init_repo(root)
+                inside = root / "ok.txt"
+                inside.write_bytes(b"allowed fixture\n")
+                for options in ([], ["--lines", "1:1"]):
+                    args = ["--repo", str(root), *options, "--file"]
+                    for file in (outside, root / ".." / outside.name):
+                        with self.subTest(file=file, options=options), \
+                                mock.patch.object(safe_diff, "inspect_disk_file") as inspect:
+                            code, out, err = _run_cli([*args, str(file)])
+                            self.assertEqual(2, code, err)
+                            self.assertEqual("", out)
+                            inspect.assert_not_called()
+                    code, out, err = _run_cli([*args, str(inside)])
+                    self.assertEqual(0, code, err)
+                    self.assertIn("allowed fixture", out)
+
+    def test_absolute_file_under_linked_ancestor_keeps_root_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp).resolve()
+            parent = top / "real" / "nested"
+            repo = parent / "project"
+            repo.mkdir(parents=True)
+            if not _make_link(top / "alias", parent) or not _make_link(repo / "outside", top):
+                self.skipTest("directory links unavailable")
+            alias = top / "alias" / repo.name
+            file = repo / "good.py"
+            file.write_bytes(b"before\n")
+            args = ["--repo", str(alias), "--file", str(alias / file.name)]
+            code, out, err = _run_cli([*args, "--lines", "1:1"])
+            self.assertEqual(0, code, err)
+            self.assertIn("before", out)
+            _init_repo(repo)
+            _git(repo, "add", file.name)
+            _git(repo, "commit", "-m", "base")
+            file.unlink()
+            code, out, err = _run_cli([*args, "--include-deleted"])
+            self.assertEqual(0, code, err)
+            self.assertIn("-before", out)
+            with mock.patch.object(safe_diff, "inspect_disk_file") as inspect, \
+                    mock.patch.object(safe_diff, "get_tracked_diff") as diff:
+                for path in (alias / "outside" / "alias" / repo.name / "bad", alias / ".." / "bad"):
+                    code, out, err = _run_cli(["--repo", str(repo), "--file", str(path)])
+                    self.assertEqual(2, code, out)
+                    self.assertEqual("", out)
+                inspect.assert_not_called()
+                diff.assert_not_called()
+
+    def test_file_paths_keep_temp_alias_and_check_the_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("plain", "git"):
+                root = Path(tmp) / name
+                root.mkdir()
+                inside = root / "note.txt"
+                inside.write_bytes(b"old line\n")
+                if name == "git":
+                    _init_repo(root)
+                    _git(root, "add", inside.name)
+                    _git(root, "commit", "-m", "base")
+                inside.write_bytes(b"new line\n")
+                sub = root / "sub"
+                sub.mkdir()
+                for options in ([], ["--lines", "1:1"]):
+                    for target, file in ((root, inside), (root, inside.resolve()), (root, inside.name),
+                                         (sub if name == "git" else root.resolve(), inside)):
+                        with self.subTest(target=target, file=file, options=options):
+                            code, out, err = _run_cli(["--repo", str(target), "--file", str(file), *options])
+                            self.assertEqual(0, code, err)
+                            self.assertIn("new line", out)
+                            self.assertEqual(name == "git" and not options, "-old line" in out)
+                    for file in (sub / ".." / inside.name, root / ".." / name / inside.name):
+                        with mock.patch.object(safe_diff, "inspect_disk_file") as inspect:
+                            code, out, err = _run_cli(["--repo", str(root), "--file", str(file), *options])
+                            self.assertEqual(2, code, err)
+                            self.assertEqual("", out)
+                            inspect.assert_not_called()
+
+    def test_file_symlink_is_rejected_before_disk_or_patch_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            file = repo / "link.txt"
+            file.write_bytes(b"do not open")
+            # Windows may require elevation to create a file symlink.
+            target = file.resolve()
+            original = Path.is_symlink
+            with mock.patch.object(Path, "is_symlink", lambda p: p == target or original(p)), \
+                    mock.patch.object(safe_diff, "inspect_disk_file") as inspect, \
+                    mock.patch.object(safe_diff, "get_tracked_diff") as diff:
+                for options in ([], ["--lines", "1:1"]):
+                    code, out, err = _run_cli(["--repo", tmp, "--file", str(file), *options])
+                    self.assertEqual(2, code, out)
+                    self.assertIn("Unsafe file path [SYMLINK]", err)
+                    self.assertEqual("", out)
+                inspect.assert_not_called()
+                diff.assert_not_called()
+
+    def test_offline_file_skipped_for_explicit_and_automatic_previews(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _init_repo(repo)
+            offline = repo / "offline.txt"
+            offline.write_bytes(b"do not open")
+            (repo / "ok.txt").write_bytes(b"visible fixture")
+            original = safe_diff._check_unsafe_entry
+
+            def check(path, **kwargs):
+                return "OFFLINE" if Path(path) == offline else original(path, **kwargs)
+
+            with mock.patch.object(safe_diff, "_check_unsafe_entry", side_effect=check), \
+                    mock.patch.object(safe_diff, "inspect_disk_file", wraps=safe_diff.inspect_disk_file) as inspect:
+                code, out, err = _run_cli(["--repo", tmp, "--file", offline.name])
+                self.assertEqual(2, code, out)
+                self.assertIn("OFFLINE", err)
+                code, out, err = _run_cli(["--repo", tmp, "--file", str(Path(tmp) / offline.name),
+                                           "--lines", "1:1"])
+                self.assertEqual(2, code, out)
+                self.assertIn("OFFLINE", err)
+                inspect.assert_not_called()
+                code, out, err = _run_cli(["--repo", tmp, "--no-filter"])
+                self.assertEqual(0, code, err)
+                self.assertIn("Scan=PARTIAL", out)
+                self.assertIn("SKIPPED/OFFLINE", out)
+                self.assertIn("visible fixture", out)
+                self.assertNotIn("do not open", out)
+                inspect.assert_called_once_with(repo / "ok.txt")
 
     def test_single_file_ranged_read_clamping_and_non_git_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -654,6 +981,102 @@ class SafeDiffTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
             self.assertLessEqual(len(proc.stdout), 512)
             self.assertTrue(proc.stdout.startswith(b"[safe_diff] Mode=NON-GIT"))
+
+    def test_history_distinguishes_file_to_symlink_from_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            _init_repo(repo)
+            for name in ("rules", "gone"):
+                (repo / name).write_bytes(b"old content\n")
+            _git(repo, "add", "rules", "gone")
+            _git(repo, "commit", "-m", "files")
+            # Record a real Git symlink even on Windows without symlink privileges.
+            (repo / "rules").write_bytes(b"target")
+            oid = _git(repo, "hash-object", "-w", "rules").stdout.strip()
+            _git(repo, "update-index", "--cacheinfo", "120000," + oid + ",rules")
+            _git(repo, "rm", "gone")
+            _git(repo, "commit", "-m", "replace and delete")
+            base = "HEAD~1..HEAD"
+            expected = _git(repo, "diff", base, "--", "rules").stdout
+            self.assertIn("deleted file mode", expected)
+            self.assertIn("new file mode 120000", expected)
+            original = safe_diff._check_unsafe_entry
+
+            def check(path, **kwargs):
+                if path in (repo / "rules", repo / "gone"):
+                    return "SYMLINK"
+                return original(path, **kwargs)
+
+            with mock.patch.object(safe_diff, "_check_unsafe_entry", side_effect=check):
+                args = ["--repo", tmp, "--base", base, "--file"]
+                code, out, err = _run_cli([*args, "rules"])
+                self.assertEqual(0, code, err)
+                self.assertIn(expected, out)
+                code, out, err = _run_cli([*args, "gone"])
+                self.assertEqual(0, code, err)
+                self.assertIn("[DELETED;", out)
+                self.assertNotIn("-old content", out)
+
+    def test_deleted_child_of_directory_replaced_by_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            folder = repo / "conf"
+            folder.mkdir()
+            (folder / "a.json").write_bytes(b"{}\n")
+            _git(repo, "add", "conf")
+            _git(repo, "commit", "-m", "folder")
+            _git(repo, "rm", "-r", "conf")
+            folder.write_bytes(b"now a file\n")
+            _git(repo, "add", "conf")
+            for base in (None, "HEAD~1..HEAD"):
+                if base:
+                    _git(repo, "commit", "-m", "replace folder")
+                with self.subTest(base=base):
+                    args = ["--repo", tmp, "--file", "conf/a.json", "--include-deleted"]
+                    code, out, err = _run_cli(args + (["--base", base] if base else []))
+                    self.assertEqual(0, code, err)
+                    self.assertIn("-{}", out)
+                    self.assertNotIn("now a file", out)
+
+    def test_only_commit_ranges_allow_linked_or_offline_worktree_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp).resolve()
+            repo = top / "repo"
+            folder = repo / "dir"
+            folder.mkdir(parents=True)
+            _init_repo(repo)
+            for version in (b"before\n", b"after\n"):
+                (folder / "file").write_bytes(version)
+                (repo / "offline").write_bytes(version)
+                _git(repo, "add", "dir/file", "offline")
+                _git(repo, "commit", "-m", version.decode().strip())
+            folder.rename(top / "outside")
+            (top / "outside" / "file").write_bytes(b"private worktree data\n")
+            if not _make_link(folder, top / "outside"):
+                self.skipTest("directory links unavailable")
+            original = safe_diff._check_unsafe_entry
+
+            def check(path, **kwargs):
+                return "OFFLINE" if path == repo / "offline" else original(path, **kwargs)
+
+            with mock.patch.object(safe_diff, "_check_unsafe_entry", side_effect=check), \
+                    mock.patch.object(safe_diff, "inspect_disk_file") as inspect:
+                for file in ("dir/file", "offline"):
+                    args = ["--repo", str(repo), "--file", file]
+                    for opts in ([], ["--lines", "1:1"], ["--base", "HEAD"]):
+                        with mock.patch.object(safe_diff, "get_tracked_diff") as diff:
+                            code, out, err = _run_cli([*args, *opts])
+                            self.assertEqual(2, code, out)
+                            self.assertIn("Unsafe file path", err)
+                            diff.assert_not_called()
+                    for base in ("HEAD~1..HEAD", "HEAD~1...HEAD"):
+                        with self.subTest(file=file, base=base):
+                            code, out, err = _run_cli([*args, "--base", base])
+                            self.assertEqual(0, code, err)
+                            self.assertIn("-before\n+after", out)
+                            self.assertNotIn("private worktree data", out)
+                inspect.assert_not_called()
 
     def test_empty_base_diff_never_falls_back_to_disk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1075,23 +1498,6 @@ class SafeDiffTests(unittest.TestCase):
             (outside / "leak.txt").write_text("secret\n", encoding="utf-8")
             link_path = root / "link_dir"
 
-            def _make_link(src_link: Path, dst_target: Path) -> bool:
-                if sys.platform.startswith("win"):
-                    proc = subprocess.run(
-                        ["cmd", "/c", "mklink", "/J", str(src_link), str(dst_target)],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if proc.returncode == 0:
-                        return True
-                if hasattr(os, "symlink"):
-                    try:
-                        os.symlink(dst_target, src_link, target_is_directory=True)
-                        return True
-                    except (OSError, NotImplementedError):
-                        return False
-                return False
-
             if not _make_link(link_path, outside):
                 self.skipTest("neither Windows junction nor symlink creation permitted")
 
@@ -1109,6 +1515,12 @@ class SafeDiffTests(unittest.TestCase):
                 self.assertNotIn("Scan=COMPLETE", out_d)
                 self.assertNotIn("leak.txt", out_d)
                 self.assertIn("link/offline placeholder", err_d)
+
+            for file in ("link_dir/leak.txt", str(link_path / "leak.txt")):
+                code, out, err = _run_cli(["--repo", str(root), "--file", file, "--lines", "1:1"])
+                self.assertEqual(2, code, out)
+                self.assertIn("Unsafe file path", err)
+                self.assertEqual("", out)
 
             # Direct link pointing to a Git repo is also refused at CLI entry.
             git_target = Path(tmp) / "git_real"

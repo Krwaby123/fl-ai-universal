@@ -50,3 +50,10 @@ class StableTest(unittest.TestCase):
                     stable.publish(stable.ROOT, root, "release", new)
                 self.assertEqual(b"local edit", changed.read_bytes())
                 self.assertEqual(files["multi-agent.md"], (first / "multi-agent.md").read_bytes())
+
+                snapshot.return_value = old, files
+                cache = first / "scripts/__pycache__"
+                cache.mkdir()
+                with self.assertRaisesRegex(ValueError, "python -B"):
+                    stable.publish(stable.ROOT, root, "release", old)
+                self.assertTrue(cache.is_dir())

@@ -76,7 +76,7 @@ python -X utf8 scripts/setup_project.py --clear-handoff-dir
 运行全仓自动化单元测试：
 
 ```bash
-python -X utf8 -m unittest discover -s scripts -p "test_*.py" -v
+python -B -X utf8 -m unittest discover -s scripts -p "test_*.py" -v
 ```
 
 ---
