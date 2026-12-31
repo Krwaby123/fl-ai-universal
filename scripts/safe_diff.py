@@ -19,12 +19,29 @@ import argparse
 import fnmatch
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
+
+
+def python_command() -> str:
+    """Prefer the interpreter that actually ran, even when another command is stale."""
+    names = ("python", "python3") if os.name == "nt" else ("python3", "python")
+    for name in names:
+        binary = shutil.which(name)
+        try:
+            if binary and os.path.samefile(binary, sys.executable):
+                return name
+        except OSError:
+            continue
+    if os.name == "nt" and shutil.which("py"):
+        return "py -3"
+    return next((n for n in names if shutil.which(n)), names[0])
+
 
 if sys.platform.startswith("win"):
     for _stream_name in ("stdin", "stdout", "stderr"):
@@ -1129,7 +1146,7 @@ def build_drill_cmd(
     diff_lines: int | None = None,
 ) -> str:
     script_ref = sys.argv[0] if (sys.argv and sys.argv[0].endswith("safe_diff.py")) else "scripts/safe_diff.py"
-    parts = ["python", "-X", "utf8", _quote_arg(script_ref)]
+    parts = [python_command(), "-X", "utf8", _quote_arg(script_ref)]
     if repo_arg and repo_arg != ".":
         parts.extend(["--repo", _quote_arg(repo_arg)])
     if base_spec is not None:

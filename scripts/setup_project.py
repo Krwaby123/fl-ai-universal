@@ -51,7 +51,7 @@ from handoff import (  # noqa: E402
     save_handoff_config,
     validate_handoff_root,
 )
-from safe_diff import FILE_ATTRIBUTE_REPARSE_POINT, GitCommandError, GitProbeResult, probe_git_repo, run_git  # noqa: E402
+from safe_diff import FILE_ATTRIBUTE_REPARSE_POINT, GitCommandError, GitProbeResult, probe_git_repo, python_command, run_git  # noqa: E402
 
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -475,6 +475,7 @@ def _split_template_at_rule6(template_text: str) -> tuple[str, str]:
 def build_project_full_managed_block(template_text: str, source_ref: str, stamp: str) -> str:
     prefix_lf, _ = _split_template_at_rule6(template_text)
     rendered_prefix = _render_template_paths(prefix_lf, source_ref, format_cmd=True)
+    rendered_prefix = _local_commands(rendered_prefix, source_ref)
     return _wrap_managed_block("project-full", _mode_from_source_ref(source_ref), stamp, rendered_prefix)
 
 
@@ -486,6 +487,13 @@ def build_full_agents_content(template_text: str, source_ref: str, stamp: str) -
         f"{rest_lf}\n\n"
         f"<!-- fl-ai-universal:full | source: {REPO_NAME} | date: {stamp} -->\n"
     )
+
+
+def _local_commands(text: str, source_ref: str) -> str:
+    # A portable project's interpreter can differ between team members.
+    if source_ref == f"<{REPO_NAME}>":
+        return text.replace("（占位符换成本机仓路径）", "（替换占位符，缺 python 用 python3）")
+    return text.replace("`python -X utf8 ", f"`{python_command()} -X utf8 ")
 
 
 def build_append_agents_block(source_ref: str, stamp: str, *, template_text: str) -> str:
@@ -506,7 +514,7 @@ def build_append_agents_block(source_ref: str, stamp: str, *, template_text: str
         "缺脚本先看 `git status --short`，逐文件核对工作区和暂存区。禁裸跑全量 `git diff` 或盲读大文件。\n"
         f"2. **多模型协同联调**：仅联调时按需读 `{multi_agent_ref}`。\n"
     )
-    return _wrap_managed_block("project", _mode_from_source_ref(source_ref), stamp, body_lf)
+    return _wrap_managed_block("project", _mode_from_source_ref(source_ref), stamp, _local_commands(body_lf, source_ref))
 
 
 def build_global_rules_body(
@@ -528,8 +536,8 @@ def build_global_rules_body(
             # Legacy renderers pass an explicit style for byte-exact recognition.
             if handoff_style is None:
                 lines.append(
-                    "6. **项目规则优先**：构建、测试、协作及冲突以项目 `AGENTS.md` 或 `README.md` 为准。"
-                    "拉取、升级或同步 `fl-ai-universal` 时，核对 origin，仓址不明先问。在开发仓拉取后重读并遵循其 `AI_SETUP.md`。"
+                    "6. **项目规则优先**：遵循项目 `AGENTS.md` 或 `README.md`。"
+                    "获取、装卸或更新 `fl-ai-universal`，核对 origin，仓址不明先问。在开发仓拉取后重读并遵循其 `AI_SETUP.md`。检查生效按工具仓该手册特例。"
                 )
                 continue
             lines.append(
@@ -560,7 +568,8 @@ def build_global_rules_body(
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    return _local_commands(body, source_ref) if handoff_style is None else body
 
 
 def build_global_plugin_managed_block(
@@ -1808,7 +1817,7 @@ def _refresh_verified_managed_spans(
     if detected_mode == effective_mode == "local":
         for span in matching_spans:
             previous = raw_text[span.start : span.end_no_eol]
-            match = re.search(r'`python -X utf8 (.+?)/scripts/safe_diff\.py"? --repo ', previous)
+            match = re.search(r'`(?:python3?|py -3) -X utf8 (.+?)/scripts/safe_diff\.py"? --repo ', previous)
             old = match[1].removeprefix('"').replace('\\"', '"') if match else None
             if old != current_repo_posix:
                 detail = f"SOURCE-CHANGE: {old or '(unknown)'} -> {current_repo_posix}"
@@ -2238,6 +2247,7 @@ def _setup_global_locked(
     clear_handoff_dir: bool = False,
     actions_out: list[Action] | None = None,
     _update_only: bool = False,
+    planned_writes: dict[Path, bytes] | None = None,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
     """Install or update fl-ai-universal globally in detected AI tool directories."""
     if handoff_dir is not None and clear_handoff_dir:
@@ -2351,7 +2361,7 @@ def _setup_global_locked(
                     handoff_rule_ref=handoff_rule_ref,
                     handoff_candidates=handoff_candidates,
                     stamp=date_str,
-                    allow_multi_consolidate=(not _update_only),
+                    allow_multi_consolidate=(not _update_only and planned_writes is None),
                     explicit_portable=explicit_portable,
                 )
                 if has_handoff_mutation and op == "SWITCH-PENDING":
@@ -2402,7 +2412,7 @@ def _setup_global_locked(
                         render_block=_render_shared,
                         stamp=date_str,
                         label=f"{spec.display_name} global {REPO_NAME} block",
-                        allow_multi_consolidate=(not _update_only),
+                        allow_multi_consolidate=(not _update_only and planned_writes is None),
                         explicit_portable=explicit_portable,
                     )
                     if has_handoff_mutation and op == "SWITCH-PENDING":
@@ -2451,6 +2461,10 @@ def _setup_global_locked(
                 )
             )
 
+    if planned_writes is not None:
+        if not dry_run:
+            raise ValueError("Collecting a global plan requires a read-only preview.")
+        planned_writes.update(writes)
     completed = actions_out if actions_out is not None else []
     completed.extend(skip_actions)
     if has_handoff_mutation:
@@ -2469,13 +2483,17 @@ def _setup_global_locked(
 setup_global = _serialize_config_write(_setup_global_locked)
 
 
-@_serialize_config_write
-def remove_global(
+def hook_record(tool: str) -> Path:
+    return Path(".config") / REPO_NAME / "hooks" / f"{tool}.json"
+
+
+def _remove_global_locked(
     home_dir: Path,
     *,
     tools: list[str] | None = None,
     dry_run: bool = False,
     actions_out: list[Action] | None = None,
+    with_managed_hooks: bool = False,
 ) -> tuple[list[Action], list[GlobalToolSpec]]:
     """Cleanly remove global fl-ai-universal rules, the Antigravity plugin, and retired official skills."""
     home_resolved = home_dir.resolve()
@@ -2483,10 +2501,34 @@ def remove_global(
         raise FileNotFoundError(f"Home directory does not exist: {home_resolved}")
 
     selected_specs, skip_actions = _detect_global_tools(home_resolved, tools, for_remove=True)
+    orphan_records = []
+    if not with_managed_hooks:
+        import managed_hooks
+        for tool in tools or GLOBAL_TOOL_ORDER:
+            record = _validate_rel_path(home_resolved, hook_record(tool), boundary_label="home")
+            if not record.is_file():
+                continue
+            rel = Path(managed_hooks.HOOKS[tool][0])
+            config = _validate_rel_path(home_resolved, rel, boundary_label="home")
+            raw = _raw_file_sha256(config)[2]
+            try:
+                remaining, _ = managed_hooks.edit(_SCRIPTS_DIR.parent, tool, raw, record.read_bytes(), remove=True)
+            except managed_hooks.AmbiguousHook as exc:
+                skip_actions.append(Action("SKIP", str(config), f"{exc} 保留 {record}，Hook 可能仍生效。"))
+                continue
+            if remaining == raw:
+                orphan_records.append(record)
+            else:
+                raise ValueError(f"{tool} 有托管 Hook，请先用 scripts/onboard.py --tools {tool} --remove --dry-run 预览完整卸载。")
     actions = actions_out if actions_out is not None else []
     actions.extend(skip_actions)
     handoff_cfg_path = get_handoff_config_path(home_resolved) if tools is None else None
     validated = _preflight_global_specs(home_resolved, selected_specs)
+
+    for record in orphan_records:
+        if not dry_run:
+            record.unlink()
+        actions.append(Action("REMOVE", str(record), "Hook 已不存在，清理归属记录"))
 
     for spec, rules_dst, plugin_json_dst, skill_dst, rules_text, manifest_text, nested_manifests_found in validated:
         if spec.mode == "antigravity_plugin":
@@ -2657,6 +2699,9 @@ def remove_global(
     return actions, selected_specs
 
 
+remove_global = _serialize_config_write(_remove_global_locked)
+
+
 def format_global_hints(
     selected_specs: list[GlobalToolSpec],
     *,
@@ -2714,7 +2759,7 @@ def format_global_hints(
         if antigravity_active:
             hints.append(
                 "[GLOBAL-ANTIGRAVITY] Antigravity 全局配置以独立插件安装（~/.gemini/config/plugins/fl-ai-universal），"
-                "下次对话自动生效，也可在 Antigravity 插件列表中随时开关，或执行 --remove-global 一键彻底卸载。"
+                "请在插件列表核对启用状态，新会话复验加载。"
             )
         if dry_run:
             hints.append("[GLOBAL-TIP] 确认后去掉 --dry-run 执行；日后随时可用 --remove-global 一键干净卸载。")
@@ -3752,6 +3797,8 @@ def main(argv: list[str] | None = None) -> int:
 
         for act in result.actions:
             print(f"{prefix}[{act.op}] {act.path} — {act.detail}")
+        if include_global:
+            print("[HOOK] 规则更新不改 Hook。已启用托管 Hook 时，按原选项用 onboard.py --check 单独核验并预览升级。")
         for hint in format_update_hints(result, dry_run=args.dry_run, confirm_delete=args.confirm_delete):
             print(hint)
         return 0

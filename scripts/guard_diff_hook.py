@@ -106,8 +106,8 @@ def _quote_arg(val: str) -> str:
 
 def _build_deny_reason(repo_dir: str | None, opts: list[str], pos: list[str]) -> str:
     safe_diff = Path(__file__).resolve().parent / "safe_diff.py"
-    safe_cmd = f'python -X utf8 "{safe_diff}" --repo {_quote_arg(repo_dir) if repo_dir else "."}'
-
+    python = "python3" if Path(sys.executable).name.startswith("python3") else "python"
+    safe_cmd = f'{python} -X utf8 "{safe_diff}" --repo {_quote_arg(repo_dir) if repo_dir else "."}'
     if any(t in ("--cached", "--staged") for t in opts):
         git_cmd = f"git -C {_quote_arg(repo_dir)}" if repo_dir else "git"
         ref_part = (" " + " ".join(_quote_arg(p) for p in pos)) if pos else ""

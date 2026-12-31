@@ -18,6 +18,9 @@ FILES = (
     "scripts/README.md", "scripts/guard_diff_hook.py", "scripts/handoff.py",
     "scripts/safe_diff.py", "scripts/setup_project.py",
 )
+ONBOARD_FILES = ("CLAUDE.md", "GEMINI.md", "scripts/onboard.py", "scripts/managed_hooks.py",
+                 "scripts/preflight.sh", "scripts/preflight.ps1")
+FILES += ONBOARD_FILES
 TESTS = tuple("scripts/test_" + Path(f).name for f in FILES if f.endswith(".py"))
 
 
@@ -28,9 +31,14 @@ def snapshot(source: Path, ref: str) -> tuple[str, dict[str, bytes]]:
         ).stdout
 
     commit = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode("ascii").strip()
-    data = git("archive", "--format=zip", commit, "--", *FILES, *TESTS)
+    # Releases predating onboarding must still be exportable for rollback.
+    names = FILES + TESTS
+    if not git("ls-tree", "--name-only", commit, "--", "scripts/onboard.py", "scripts/managed_hooks.py"):
+        names = tuple(name for name in names if name not in ONBOARD_FILES
+                      and name not in ("scripts/test_onboard.py", "scripts/test_managed_hooks.py"))
+    data = git("archive", "--format=zip", commit, "--", *names)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        files = {name: archive.read(name) for name in FILES + TESTS}
+        files = {name: archive.read(name) for name in names}
     for name, content in files.items():
         if name.endswith(".py"):
             compile(content, name, "exec")

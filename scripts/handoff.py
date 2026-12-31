@@ -39,6 +39,7 @@ from safe_diff import (  # noqa: E402
     FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT,
     cap_utf8_output,
+    python_command,
     probe_git_repo,
 )
 
@@ -803,7 +804,7 @@ def _build_relay_cmd(
             raise ValueError("third requires a validated --target.")
         _, source_stage, author = reviewed.path.stem.split("-", 2)
         reply_stage = REPLY_STAGE[source_stage]
-        read = f"python -X utf8 {handoff_ref} read {scope} --max-bytes 60000 --file"
+        read = f"{python_command()} -X utf8 {handoff_ref} read {scope} --max-bytes 60000 --file"
         lines = [
             f"转给复审汇总方，严格只读目标仓库，汇总后只回主写方 {author}。{boundary}",
             "若你是本轮第三方，提醒误转并停下。若你是主写方，原因不明时先问是否误转。"
@@ -825,7 +826,7 @@ def _build_relay_cmd(
         safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
         lines.extend([
             "对照原需求独立复审实际改动，先查最可能推翻结论的反例。一并评估主写方新发现的问题或改动建议。",
-            f"先跑 python -X utf8 {safe_diff_ref} --repo {repo_cmd}",
+            f"先跑 {python_command()} -X utf8 {safe_diff_ref} --repo {repo_cmd}",
             "有截断或遗漏按第三章补看，未核实的范围要明说。",
         ])
     else:
@@ -851,7 +852,7 @@ def _build_relay_cmd(
         "有合规 UTF-8 草稿优先用 --input-file <草稿路径> 替换 --write-stdin，不用 Get-Content 转传。"
         "PowerShell 5.1 传正文先设 $OutputEncoding=[Text.UTF8Encoding]::new($false)。"
         f"核对首尾，编号以输出为准（预计 {next_seq_after:02d}）。",
-        f"python -X utf8 {handoff_ref} next {scope} --stage {reply_stage} --model <你的模型名> --write-stdin",
+        f"{python_command()} -X utf8 {handoff_ref} next {scope} --stage {reply_stage} --model <你的模型名> --write-stdin",
     ])
     return "\n".join(lines)
 

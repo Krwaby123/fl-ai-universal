@@ -780,18 +780,19 @@ class HandoffTest(unittest.TestCase):
 
     def _relay_next_args(self, card: str, script: Path, root: Path, repo: Path, task: str, stage: str) -> list[str]:
         # Parse only the proposed CLI, never the surrounding prose. Check all arguments before using them.
-        commands = re.findall(r'^python -X utf8 .+ next .+ --write-stdin$', card, re.MULTILINE)
+        commands = re.findall(r'^(?:python3?|py -3) -X utf8 .+ next .+ --write-stdin$', card, re.MULTILINE)
         self.assertEqual(1, len(commands), card)
         args = shlex.split(commands[0])
-        self.assertEqual(["python", "-X", "utf8", script.as_posix()], args[:4])
+        prefix = [*ho.python_command().split(), "-X", "utf8", script.as_posix()]
+        self.assertEqual(prefix, args[:len(prefix)])
         self.assertEqual(
             ["next", "--dir", root.as_posix(), "--repo", repo.as_posix(), "--task", task,
              "--stage", stage, "--model", "<你的模型名>", "--write-stdin"],
-            args[4:],
+            args[len(prefix):],
         )
         self.assertNotRegex(card, r"\d+-(?:codereview|review|discuss)-<你的模型名>\.md")
         self.assertIn("编号以输出为准", card)
-        return args[4:]
+        return args[len(prefix):]
 
     def test_relay_cmd_prompts_are_scoped_by_stage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -907,14 +908,15 @@ class HandoffTest(unittest.TestCase):
             self.assertIn("未解除的 🔴", card)
 
             # Check the two exact reads before replaying them in an otherwise blank session.
-            commands = re.findall(r"^python -X utf8 .+ read .+$", card, re.MULTILINE)
+            commands = re.findall(r"^(?:python3?|py -3) -X utf8 .+ read .+$", card, re.MULTILINE)
             self.assertEqual(2, len(commands))
             for command, name, tail in zip(commands, (main, "06-third-peer.md"), ("原方案", "末尾证据")):
                 args = shlex.split(command)
-                self.assertEqual(["python", "-X", "utf8", (SCRIPTS_DIR / "handoff.py").as_posix(), "read",
+                prefix = [*ho.python_command().split(), "-X", "utf8", (SCRIPTS_DIR / "handoff.py").as_posix()]
+                self.assertEqual([*prefix, "read",
                                   "--dir", root.as_posix(), "--repo", repo.as_posix(), "--task", task,
                                   "--max-bytes", "60000", "--file", name], args)
-                read = _run_handoff(*args[4:], "--home", str(base / "home"))
+                read = _run_handoff(*args[len(prefix):], "--home", str(base / "home"))
                 self.assertEqual(0, read.returncode, read.stderr)
                 self.assertTrue(read.stdout.strip().endswith(tail))
             self.assertIn("=== CONTENT: 05-fix-writer-a.md ===", run("latest", "--read-main"))

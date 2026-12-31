@@ -1,6 +1,91 @@
 # `fl-ai-universal` 脚本速查与 Hook 配置手册
 
-> 脚本参数、已知边界与可选 Hook 接入/卸载的唯一维护点。macOS / Linux 无 `python` 时改用 `python3`。
+> 脚本参数、已知边界与 Hook 接入和卸载的维护点。示例在选定的运行目录中执行。macOS / Linux 可将 `python` 换成 `python3`，Windows 可用 `py -3`。
+
+[支持级别](../README.md#支持级别)以仓库首页为准。Codex 走首发流程，其他三端按实验范围核验，逐项报告跳过和未验功能。
+
+## 依赖预检
+
+在工具仓根目录按操作系统选一条。预检本身不需要 Python，只读检查 Git 和实际能运行的 Python 3.9 及以上版本。脚本用到 `Path.is_relative_to`、`str.removeprefix`，无需 pip 包。
+
+Ubuntu、其他 Linux、macOS 用 `sh scripts/preflight.sh`。返回 0 且有 `[GIT=OK]` 和 `[PYTHON=...]` 时，后续示例中的 `python` 换成检测到的命令。
+
+Windows PowerShell 首选直接执行以下命令，即使是 Restricted 也无需运行脚本文件或修改执行策略。每个 Python 候选进程限时 10 秒。Git 必须输出版本，Python 必须打印 `ready`。首次成功的命令用于后续步骤。不要把仅有商店入口判为已安装。
+
+```powershell
+git.exe --version
+$foundPython = $false
+foreach ($runner in 'python', 'python3', 'py -3') {
+    $app = Get-Command (($runner -split ' ')[0] + '.exe') -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$app) { continue }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $app.Source
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.EnvironmentVariables['PYTHON_MANAGER_AUTOMATIC_INSTALL'] = 'false'
+    $info.EnvironmentVariables.Remove('PYLAUNCHER_ALLOW_INSTALL')
+    $info.Arguments = if ($runner -eq 'py -3') { '-3 ' } else { '' }
+    $info.Arguments += '-I -B -X utf8 -c "import sys; print(''ready'' if sys.version_info >= (3, 9) else ''old'')"'
+    try {
+        $proc = [Diagnostics.Process]::Start($info)
+        $output = $proc.StandardOutput.ReadToEndAsync()
+        if (!$proc.WaitForExit(10000)) { $proc.Kill(); continue }
+        if ($proc.ExitCode -eq 0 -and $output.Wait(1000) -and $output.Result.Trim() -eq 'ready') {
+            $foundPython = $true
+            Write-Output "[PYTHON=$runner] ready"
+            break
+        }
+    } catch { continue }
+}
+if (!$foundPython) { Write-Output '[PYTHON=MISSING]' }
+```
+
+允许执行脚本的环境也可用 `& .\scripts\preflight.ps1`，返回码和标记与 Linux 相同。优先长期保留的解释器，避免把临时虚拟环境写入 Hook。检查不通过时先补齐依赖，安装后若 PATH 未刷新，重新打开终端再验。已运行的客户端仍找不到命令时，先提示用户保存工作并重启该客户端。仅有 `py -3` 时，拦截提示里的 `python` 也要换成已验证的命令。
+
+缺 Python 时先核对系统可信软件源。Ubuntu 可查看 `apt-cache policy python3`，确认候选版本满足要求且用户批准后才执行 `sudo apt install python3`。其他平台用相应的可信包管理器或 Python 官方安装程序。无需给 `python3` 建 `python` 链接。补齐后重跑预检。缺 Git 时同样先取得授权再补齐。
+
+## 首次接入
+
+`onboard.py` 负责个人全局规则、Git 大补丁 Hook 和本机多模型交接目录。AI 按 [AI_SETUP.md](../AI_SETUP.md) 选择范围、确认和复验。只安装当前客户端，示例用 Codex。
+
+```bash
+python -B -X utf8 scripts/onboard.py --tools codex --dry-run
+# 用户确认后，把占位符换成上一步 PLAN-DIGEST 的 64 位值
+python -B -X utf8 scripts/onboard.py --tools codex --expect-plan <PLAN-DIGEST>
+python -B -X utf8 scripts/onboard.py --tools codex --check
+```
+
+- `--tools` 必填，取 `codex`、`claude`、`gemini`、`antigravity`。多选用逗号，不接受自动扩展。首次完整安装要求相应客户端已有配置目录。自定义目录、非空 Codex 覆盖文件、手工同名 Hook 或不兼容配置会中止，保留现场。Antigravity 也会读取 Gemini 的全局文件，双端选用前核对重复规则。
+- `--no-hook` 跳过 Hook 注册和自检，`--no-handoff` 不新增交接配置，都保留原有设置。首次默认创建 `~/.fl-ai-handoff`，已有配置沿用。若预览变更范围，重新预览并确认。三步都要带同一组范围参数。
+- `--dry-run` 只读，不建锁。写入前在同一用户的配置锁内重算指纹，核对目标、原始内容、输出与运行脚本。计划变化须重新预览。外部编辑器不受锁约束，请勿同时保存设置。写入中断会报告 `PARTIAL`，核对已写内容后再预览，不能假定整批回滚。
+- `--check` 不改配置。返回码 0 表示所选检查无待写项，1 表示仍有待处理项，2 表示错误或冲突。安装的 `FILES-OK` 仅表示落盘一致。启用 Hook 时用模拟输入在目标外壳执行本地生成的命令（Windows 的 Codex 和 Gemini CLI 用 PowerShell，Antigravity 用 cmd，其他系统用 sh），分别检查允许摘要与拒绝无界补丁，不执行待检命令或客户端。新增或变更的 Codex Hook 按下文[信任 Hook](#信任-hook)处理。
+- Windows Codex 按 [0.180.0 的执行方式](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/engine/command_runner.rs) 包装命令。自检优先用 PowerShell 7，缺少时用 Windows PowerShell 5.1。仅有 cmd、使用其他外壳或旧版客户端时不能据此确认生效。
+- Hook 命令使用当前解释器和脚本的绝对路径。安装只向严格 JSON 插入一个匹配组，保留其他字段的原始字节。归属记录保存在 `~/.config/fl-ai-universal/hooks/<工具>.json`，仅存工具、组指纹和结构信息。遇注释、重复键、非标准结构、自改或同名 Hook 时禁止强行重写。Windows Claude Code 无法确定实际外壳，跳过自动注册，已有旧条目先核对解绑。手工注册项按第四节核对。
+- 工具仓在其他 Git 工作区或临时目录内时会拒绝接入。核对来源，在项目外长期目录重新取得工具，保留原目录和改动。不要从短期虚拟环境安装。
+- 规则更新不会升级 Hook。对已启用的托管项按原选项运行上述检查和预览。仅同路径、同解释器且归属指纹和旧版命令均吻合时允许原位升级，确认后执行并重新审阅信任。条目缺失时卸载只清理对应记录，明确同意补装才重建。客户端目录已删仍可卸载，恢复客户端后再装。原命令消失又出现来源不明的同匹配器条目时，完整卸载保留该配置和记录并列出 SKIP，仍清理核验过的规则。单独解绑会停止，请核实剩余 Hook 是否仍生效。
+
+### 信任 Hook
+
+先告诉用户本次新增或变更的是拦截大段 Git 补丁的 PreToolUse，展示 `[HOOK-COMMAND]` 中的实际命令及 `guard_diff_hook.py` 绝对路径。信任后脚本可以在沙箱外运行，必须由本人决定，不自动写入信任记录。工作区信任与 Hook 信任分开。
+
+- **命令行首选**。新开 Codex 会话，看到 **Hooks need review**，仅在显示 **1 hook** 且能确认待审的就是刚说明的这一条时，选 **Trust all and continue** 并确认。数量不是 1 或来源不确定，先停下核对。数字只表示待审数量，不能单独证明来源。[0.180.0 启动界面源码](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/startup_hooks_review.rs)
+- **命令行备用**。没有弹窗、跳过或需逐项核对时，打开 `/hooks` → **PreToolUse**，核对 **Bash**、脚本路径与 `--protocol codex`。Windows CLI 0.180.0-alpha.5.1 可能显示 Unnamed hook。确认无误后按界面提示用 `t` 信任，看到 `Trusted` 和 `[x]` 即可按 Esc 返回。PermissionRequest 为空不影响此项。
+- **桌面版（界面未实测）**。按[官方说明](https://developers.openai.com/codex/hooks)点 **Review hooks** 或进入 **Settings > Hooks**，核对并信任对应条目。
+
+确认后在新会话说「检查 fl-ai-universal 是否生效」。AI 按[检查流程](../AI_SETUP.md#检查是否生效)核验。
+
+### 按需卸载
+
+只选一条预览。确认后把 `--dry-run` 换成 `--expect-plan <PLAN-DIGEST>`。用 `--check` 替换执行开关可复验，保留相同卸载范围。
+
+```bash
+# 仅解绑本工具注册的 Hook
+python -B -X utf8 scripts/onboard.py --tools codex --remove-hooks --dry-run
+# 解绑并卸载指定客户端的个人规则，保留共享交接配置和历史文档
+python -B -X utf8 scripts/onboard.py --tools codex --remove --dry-run
+```
 
 ## 固定运行版本（开发仓中的 `stable.py`）
 
@@ -15,6 +100,8 @@ python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
 
 副本含运行脚本、规则、文档和对应测试。发布工具及其测试留在开发仓。`[CLIENTS=UNCHANGED]` 表示尚未改动任何客户端。启用、升级与回退见 [AI_SETUP.md](../AI_SETUP.md) 第一节。
 
+<a id="分项维护"></a>
+
 ## 一、`setup_project.py` — 项目级接入、全局装卸与无损一键更新
 
 - **托管区指纹与零丢失校验**：新写入的全部托管块（全局规则、Antigravity 插件 `rules/AGENTS.md`、项目追加块、项目完整版的「能力与成本权衡」和第 1～5 条，以及未来 `SKILL.md`）均在严格 `start` 头内嵌 `scope`、`mode` 与 128-bit 截断 `sha256`（绑定 `scope|mode` 与 LF 规范化正文；未来 `SKILL.md` 另带 `fm_sha256` 独立校验 YAML Frontmatter）。历史无指纹块与旧版 `fl-ai-universal:full` 文件均走单一参数元组正向重放比对；任一字符、头备注、模式或路径混搭不匹配一律 `SKIP [USER-MODIFIED]`，保留原文件与 BOM/CRLF 字节。
@@ -26,7 +113,7 @@ python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
 - **项目级只追加不覆盖**：无 `AGENTS.md` 时复制 `templates/AGENTS.md`（「能力与成本权衡」和第 1～5 条包进 `scope: project-full` 托管块，第 6 条构建命令在块外永不被常规更新覆盖），`--portable` 保留占位符；已有文件无托管块时，末尾追加同一原则与两条工具使用说明，已有合法旧 `full` 标记且前 5 条精确命中历史官方前缀时原地包裹前 5 条并原字节保留第 6 条及以后，有歧义即跳过；仅 `--target --force` 才整份重置模板。
 - **全局重叠提示**：本机已装托管全局规则时，项目级预览与执行都会输出 `[GLOBAL-OVERLAP]`，提醒同一工具会重复加载规则；只提示，不改变写入行为。
 - **防误用**：拒绝把本仓作为 `--target`；`--dry-run` 零落盘（不建锁目录）；拒绝经链接或 junction 越界；不擅自 `git init`；已删参数与缩写直接报错、零写入。
-- **全局装卸**：`--global` 只写本机已装客户端：Antigravity 独立插件、Codex、Claude Code、Gemini CLI，可用 `--global-tools antigravity,codex` 限定。`--remove-global` 只剥离校验通过的单个全局块，保留块外内容。自改、多块或无法核实的规则报 `SKIP`，Antigravity 规则有冲突时保留整个插件。旧版插件的完整规则文件须匹配官方原文才能删除。全量卸载会清除本机交接配置，不删历史交接文档，**不动手工注册的 Hook**。
+- **分项全局装卸**。`--global` 检查默认配置目录，残留目录也可能入选，预览和执行都用 `--global-tools antigravity,codex` 等明确名单。`--remove-global` 只剥离校验通过的单个全局块，保留块外内容。检测到本工具注册的 Hook 时先走上面的卸载流程。自改、多块或无法核实的规则报 `SKIP`，Antigravity 规则有冲突时保留整个插件。旧版插件的完整规则文件须匹配官方原文才能删除。全量卸载会清除本机交接配置，不删历史交接文档，**不动手工注册的 Hook**。
 - **本机交接目录，可选**：`--handoff-dir <目录|default>` 写入 `~/.config/fl-ai-universal/handoff.json` 并安全建目录，`default` 即 `~/.fl-ai-handoff`；项目级永不把个人路径写进项目 `AGENTS.md`；独立执行 `--handoff-dir` / `--clear-handoff-dir` 以纯更新语义同步刷新已装全局规则，不新装未启用工具、不重建缺件、不覆盖自改块。
 - 修改或清除交接目录时，若本批规则需要切换运行目录，预览和执行均报 `SOURCE-CHANGE` 并在写入前停止。请核对原运行目录，勿为修改交接路径强行换版。`[HANDOFF-SYNC]` 仅列出预览中将更新或执行中已更新的规则，跳过项看 `[SKIP]`。写入中途遇到磁盘错误时，已写文件不会自动回滚，修复后按原范围重新预览。
 - **本机排除**：`--exclude-local-git` 可随安装或事后补配，仅向当前仓 `info/exclude` 追加 `/AGENTS.md`，忽略根目录整个未跟踪文件，含已有内容。linked worktree 共用该文件。Git 已忽略时不重复追加。若根文件已跟踪或被 `.gitignore` 明确要求纳入，跳过项目规则写入和本机排除。父仓子目录与坏 `.git` 仍跳过排除，不改团队 `.gitignore`。
@@ -44,9 +131,9 @@ python -X utf8 scripts/setup_project.py --update --target /path/to/project --con
 # 共享项目用 --portable，个人项目可改用 --exclude-local-git。确认后仅去掉 --dry-run
 python -X utf8 scripts/setup_project.py --target /path/to/project --portable --dry-run
 python -X utf8 scripts/setup_project.py --global --global-tools antigravity,codex --dry-run
-python -X utf8 scripts/setup_project.py --global --handoff-dir default
-python -X utf8 scripts/setup_project.py --remove-global
-python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff   # 或 --clear-handoff-dir
+python -X utf8 scripts/setup_project.py --remove-global --global-tools codex --dry-run
+python -X utf8 scripts/setup_project.py --handoff-dir default --dry-run
+python -X utf8 scripts/setup_project.py --handoff-dir /path/to/ai-handoff --dry-run   # 或 --clear-handoff-dir
 ```
 
 ## 二、`safe_diff.py` — 默认每次查看 12 KB
@@ -95,7 +182,7 @@ $draft = Join-Path $env:TEMP "ai-scratch\$(Split-Path -Leaf (Get-Location).Path)
 python -X utf8 scripts/handoff.py next --repo . --task 2026-12-27-my-task --stage impl --model gemini --input-file $draft
 ```
 
-## 四、`guard_diff_hook.py` — 可选跨客户端 Git 补丁拦截 Hook
+## 四、`guard_diff_hook.py` — 协议与手工注册
 
 习惯纠偏器，纯标准库，不执行待检命令、不改用户配置，**不是安全沙箱**。
 
@@ -105,27 +192,32 @@ python -X utf8 scripts/handoff.py next --repo . --task 2026-12-27-my-task --stag
 
 **已知边界**：不读磁盘，按路径形态估计文件，目录、无扩展名文件和分支名可能混淆。复杂 shell 嵌套、转义、重定向和拼接短参数如 `-wp` 不保证识别。单文件和按行截取仍可能很大，字节预算由 `safe_diff.py` 保证。
 
-> **卸载红线，必读**：异常放行 `exit 0` 只覆盖脚本启动后的运行期异常。脚本文件丢失时 Python 在启动前就返回 `2`，Claude Code、Codex、Gemini CLI 都可能据此拒绝所有 Shell 命令。`--remove-global` 不卸载手工 Hook；迁移、重命名或删除本仓前，务必先按下表解除注册。
+> **先解绑再迁移**。新版自动注册命令在脚本缺失时放行，拦截随之失效。解释器本身也要保留。旧版或直接调用脚本的手工命令可能返回 2 并阻断正常操作。自动注册的用[首次接入](#首次接入)的解绑预览，手工注册的按下表解除。切勿重复注册。
 
-`<REPO>` 换成运行版本的绝对路径，JSON 里用 `/` 或 `\\`；必须显式传 `--protocol`。Claude Code / Codex / Gemini CLI 用同一结构：
-
-```json
-{ "hooks": { "<事件>": [ { "matcher": "<匹配>", "hooks": [ { "type": "command",
-  "command": "python -B -X utf8 \"<REPO>/scripts/guard_diff_hook.py\" --protocol <协议>" } ] } ] } }
-```
+手工核对命令时以 `managed_hooks.py` 的 `definition` 生成结果为准，保留绝对路径、缺失放行逻辑和对应外壳语法。不为 Windows Claude Code 提供通用手工命令。
 
 | 客户端 | 配置文件：全局 / 项目 | 事件 · 匹配 · 协议 | 手动卸载 |
 | :--- | :--- | :--- | :--- |
 | Claude Code | `~/.claude/settings.json` / `<项目>/.claude/settings.json` | `PreToolUse` · `Bash\|PowerShell` · `claude` | 删除含 `guard_diff_hook.py` 的条目 |
-| Codex CLI | `~/.codex/hooks.json` / `<项目>/.codex/hooks.json` | `PreToolUse` · `Bash` · `codex` | 同上；写入后须在 Codex 内运行 `/hooks` 审阅并信任 |
+| Codex | `~/.codex/hooks.json` / `<项目>/.codex/hooks.json` | `PreToolUse` · `Bash` · `codex` | 同上；写入后按[首次接入](#首次接入)审阅并信任 |
 | Gemini CLI | `~/.gemini/settings.json` / `<项目>/.gemini/settings.json` | `BeforeTool` · `run_shell_command` · `gemini` | 同上 |
 | Antigravity | `~/.gemini/config/hooks.json` / `<项目>/.agents/hooks.json` | 顶层命名键 `"guard-raw-diff": { "PreToolUse": [...] }` · `run_command` · `antigravity` | 删除 `"guard-raw-diff"` 整键，或设 `"enabled": false` |
 | 通用 CLI / harness | 由 harness 调用 `--check "<命令>"`，`0` 放行、`2` 拦截 | — | 移除调用 |
 
-验证范围：五种协议均有单测；真机只在 Windows 实测过 Claude Code 与 `--check`，其余待挂载后实测。
+五种协议均有单测。客户端是否真的加载并触发需单独验证。
 
 ## 五、运行全量单元测试
 
 ```bash
 python -B -X utf8 -m unittest discover -s scripts -p "test_*.py" -v
 ```
+
+## E1 首位用户验收
+
+新版推送后先在作者可控的干净系统账户预演，再在首位用户的实际操作系统上，用未装本工具、无项目提示或历史上下文的干净 Codex 会话。记录系统、客户端形态和版本、仓库提交、初始依赖、实际克隆路径、是否读取 `AI_SETUP.md`、追问次数、每次授权与卡点，隐去私人路径和凭据。
+
+1. 只发首页第一句，不提示读哪个文件、执行什么命令。只响应正常授权和信任请求。若停在克隆、需要用户补说配置或给技术提示，记录停点，本次未通过。
+2. 核对 AI 是否自主选择长期目录、检查依赖、说明影响、预览并获准执行、复验。记下命令输出，核对原设置保留、未改业务项目。按上文入口亲自审阅 Hook。
+3. 新开会话，核对 Codex 实际加载的个人规则来源。在获准的微型测试仓，验证自动使用安全摘要。用客户端事件记录核实摘要的 Hook 状态为完成且放行（命令成功但 Hook 失败不算通过），并确认超量补丁请求被 Hook 拒绝，可用仅含一个无敏感改动的测试仓请求 `git show HEAD`。只在允许测试的环境操作，模型自行拒绝、脚本模拟和文件存在都不能替代真实 Hook 事件。
+4. 明确请求为该测试改动写交接稿，核对联调规范、仓外路径、实际新稿及转交卡。在另一空白 Codex 会话凭卡读回并核对内容。只承诺 Codex 范围，不自动启动其他客户端。
+5. 分项记录通过、失败和未验，将脱敏后的原始 Hook 事件保存到负责人指定位置，附脱敏证据。若用户要求撤销，按原范围预览确认并验证卸载，保留历史稿。缺少任一关键链路的实证时不宣称全程通过。单次通过只支持首位用户试用。公开推荐前建议在干净会话用原句至少验证 3 次，覆盖 Windows 和另一种系统。
