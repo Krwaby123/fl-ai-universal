@@ -212,6 +212,21 @@ HISTORICAL_TEMPLATES: tuple[tuple[str, bool, bool, bool, str], ...] = (
         "5. **省上下文看改动**：看工作区改动或跨模型复审统一用 `python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`，只确认范围时加 `--stat`；禁裸跑全量 `git diff` 或盲读超大文件；仅在多模型评审或接力时按需读 `<fl-ai-universal>/multi-agent.md`。\n"
         "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n"
     ),
+    (
+        "b5833ae", True, True, True,
+        "# AGENTS.md\n"
+        "\n"
+        "> 能由脚本、测试、linter 强制的规矩不写进来，这里保留判断原则、行为底线和命令入口。\n"
+        "\n"
+        "**能力与成本权衡**：先在授权范围内把任务做对，再降低完成整件事的成本。证据不够就继续读和验。发现问题或有更好方案时，开工前会影响做法的先列出供评估，开工后先做完能做的，再随汇报说明理由。编写或维护文档、规则、提示词、Skill 和自动化流程时，先保证目标读者能正确理解、独立判断、执行和验证，再减少冗余。改动关键指引时，用实际场景或典型反例核对，不为篇幅或格式省掉必要的条件、例外或证据。\n"
+        "\n"
+        "1. **Git 边界**：默认不执行 `git commit`、`git push`、切分支或 `git add .`，仅汇报改动文件清单，由负责人验收后自行暂存与提交。\n"
+        "2. **实跑举证**：未真实执行构建、校验或测试不得宣称“已完成/已通过”，结论须附具体命令与真实输出。\n"
+        "3. **改动克制与临时文件**：只改当前目标范围，不做目标外重构；调整他人存量旧逻辑留回退线索，自写新代码保持干净不留废弃注释。临时文件依次放宿主指定的会话临时目录、系统临时目录下的 `ai-scratch/<项目名>/`，仅沙箱禁止仓外写入时用仓内 `.ai-scratch/`，不为此改 `.gitignore`；收尾只删本会话自建的临时项，无需按第 4 条确认，严禁整根或通配删除 `ai-scratch` 与系统临时目录，并用 `git status --short` 确认无杂文件。\n"
+        "4. **动手前复述与先确认**：中大型改动先用自己的话在 5 行内复述问题、目标、前提与不做范围，涉及数据/状态再列状态流转与 3 条底线，已获批准不再追问；不可逆删除、改共享或线上环境配置、执行有外部业务副作用的脚本或任务前，先列出影响范围并获确认。\n"
+        "5. **省上下文看改动**：查看改动用`python -X utf8 <fl-ai-universal>/scripts/safe_diff.py --repo .`（占位符换成本机仓路径），看范围加 `--stat`。缺脚本先看 `git status --short`，逐文件核对工作区和暂存区。禁裸跑全量 `git diff` 或盲读大文件。仅多模型联调按需读 `<fl-ai-universal>/multi-agent.md`。\n"
+        "6. **本项目构建与测试命令**：`<按当前项目替换为真实构建 / 单测 / lint 命令>`\n"
+    ),
 )
 
 HISTORICAL_HANDOFF_SUFFIX_STYLES = ("da287a5", "aad18f0")
@@ -511,7 +526,7 @@ def build_append_agents_block(source_ref: str, stamp: str, *, template_text: str
         f"## {REPO_NAME} 接入补充（{stamp} · 来自 {REPO_NAME}）\n\n"
         f"{principle}\n\n"
         f"1. **省上下文看改动**：查看改动用`python -X utf8 {safe_diff_ref} --repo .`（占位符换成本机仓路径），看范围加 `--stat`。"
-        "缺脚本先看 `git status --short`，逐文件核对工作区和暂存区。禁裸跑全量 `git diff` 或盲读大文件。\n"
+        "缺脚本且 Git 可用时先看 `git status --short`，逐文件核对工作区和暂存区。无 Git 时按清单和可用基线核对。禁裸跑全量 `git diff` 或盲读大文件。\n"
         f"2. **多模型协同联调**：仅联调时按需读 `{multi_agent_ref}`。\n"
     )
     return _wrap_managed_block("project", _mode_from_source_ref(source_ref), stamp, _local_commands(body_lf, source_ref))

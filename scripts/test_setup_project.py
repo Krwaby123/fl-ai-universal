@@ -2,6 +2,7 @@
 """Unit tests for scripts/setup_project.py."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -465,7 +466,34 @@ class SetupProjectTest(unittest.TestCase):
             self.assertEqual("NO_GIT_CLI", probe.status)
             hints = "\n".join(sp.format_env_hints(plain, probe, False))
             self.assertIn("VCS=NO_GIT_CLI", hints)
+            self.assertIn("无 Git 时按清单和可用基线核对", (plain / "AGENTS.md").read_text(encoding="utf-8"))
             self.assertFalse((plain / ".git").exists())
+
+    def test_v111_project_rules_upgrade_preserves_user_changes(self) -> None:
+        old = next(t for v, _, _, _, t in sp.HISTORICAL_TEMPLATES if v == "b5833ae")
+        self.assertEqual(hashlib.sha256(old.encode()).hexdigest(),
+                         "58c1ec9600cd4bd8e8a1c040b3676c0225c77e246d3742ae059b1b14c5590e40")
+        current = (REPO_ROOT / sp.TEMPLATE_REL_PATH).read_text(encoding="utf-8")
+        source = "D:/My Tools/releases/" + "a" * 40
+
+        def evaluate(raw: str):
+            return sp._evaluate_project_agents_update(
+                raw, current_repo_posix=source, template_text=current, stamp="2027-01-01",
+                allow_multi_consolidate=False, allow_markerless_official=True,
+            )
+
+        managed = sp.build_full_agents_content(old, source, "2026-12-29").replace(
+            "<按当前项目替换为真实构建 / 单测 / lint 命令>", "make test"
+        )
+        for raw in (old, managed):
+            with self.subTest(managed=raw == managed):
+                op, updated, _, _ = evaluate(raw)
+                self.assertEqual("UPDATE", op)
+                self.assertIn("提交、推送须负责人分别授权", updated)
+                self.assertIn("无 Git 时按清单和可用基线核对", updated)
+                self.assertEqual("UP-TO-DATE", evaluate(updated)[3])
+                self.assertEqual(("SKIP", None), evaluate(raw.replace("Git 边界", "个人规则"))[:2])
+        self.assertIn("make test", evaluate(managed)[1])
 
     def test_refuses_self_target_and_missing_target(self) -> None:
         with self.assertRaises(ValueError):
@@ -1424,7 +1452,9 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
             with self.subTest(artifact=name):
                 self.assertIn(f"{self.SOURCE_REF}/scripts/safe_diff.py", text)
                 self.assertIn(f"{self.SOURCE_REF}/multi-agent.md", text)
+                self.assertIn("无 Git 时按清单和可用基线核对", text)
                 if name == "append":
+                    self.assertIn("缺脚本且 Git 可用时", text)
                     self.assertEqual(["1", "2"], self._numbered(text))
                     continue
                 self.assertEqual(["1", "2", "3", "4", "5", "6"], self._numbered(text))
@@ -1433,6 +1463,9 @@ class GeneratedRulesBudgetTest(unittest.TestCase):
                 self.assertIn("只删本会话自建的临时项", text)
                 self.assertIn("严禁整根或通配删除 `ai-scratch` 与系统临时目录", text)
                 self.assertIn("git status --short", text)
+                self.assertIn("按第 5 条查杂文件", text)
+                self.assertIn("缺脚本或查杂文件用 `git status --short`", text)
+                self.assertIn("提交、推送须负责人分别授权", text)
                 self.assertIn("--stat", text)
                 self.assertIn("未真实执行构建、校验或测试不得宣称", text)
                 self.assertIn("结论须附具体命令与真实输出", text)

@@ -833,12 +833,17 @@ class HandoffTest(unittest.TestCase):
                     if not target_stage:
                         header = result.stdout.split("[RELAY-CMD]")[0]
                         self.assertIn("[给出稿方]", header)
+                        self.assertIn("不代拟相关续修，可交接取证", header)
+                        self.assertIn("不代拟 Git 授权", header)
                         self.assertNotIn("[给出稿方]", card)
                         self.assertNotIn("无则删", card)
                         self.assertIn("负责人本轮交办：无", card.splitlines())
                         self.assertIn("转发即同意代拟的交办内容", card)
                         self.assertIn("门禁事项不代拟，转发不算批准", card)
                         self.assertIn("未解除的 🔴", card)
+                        self.assertIn("Git 授权不得代拟，换人或转发不转移专属授权", card)
+                        self.assertIn("做法存疑先验证关键假设，暂停依赖它的修改", card)
+                        self.assertIn("其他能做的先做完", card)
                         self.assertIn("下一棒短卡", card)
                         self.assertNotIn(" next ", card)
                         continue
@@ -862,6 +867,8 @@ class HandoffTest(unittest.TestCase):
                     else:
                         self.assertIn(f'--repo "{repo.as_posix()}"', card)
                         self.assertIn("safe_diff.py", card)
+                        self.assertIn("任务起点提交号", result.stdout.partition("[RELAY-CMD]")[0])
+                        self.assertIn("起点不明先补证", card)
                         self.assertIn("反例", card)
                         self.assertIn("新发现", card)
 
@@ -1009,6 +1016,10 @@ class HandoffTest(unittest.TestCase):
                 self.assertIn("缺证不断言已有漏洞", card)
                 self.assertIn("待负责人拍板", card)
                 self.assertIn("本轮未验项", card)
+                self.assertIn("分开判断能否放行和是否沿用当前做法", card)
+                self.assertIn("不代拟相关续修", card)
+                if stage in ("impl", "fix"):
+                    self.assertIn("核实验收和实际进展", card)
 
         # These details belong to the required reading, not to every forwarded card.
         rules = (REPO_ROOT / "multi-agent.md").read_text(encoding="utf-8").split("## 四、")[0]
@@ -1016,6 +1027,63 @@ class HandoffTest(unittest.TestCase):
                       "缺什么证据", "为何拿不到", "补到什么结果", "其他模型点头无效", "不得降为备注",
                       "不在中途弹窗提问", "新发现或建议同时写进下一棒短卡"):
             self.assertIn(token, rules)
+
+    def test_review_card_command_covers_committed_and_pending_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "review repo"
+            repo.mkdir()
+            env = dict(os.environ, GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull)
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                    cwd=repo, env=env, encoding="utf-8",
+                ).strip()
+
+            git("init", "-q")
+            people = repo / "people.py"
+            people.write_text("result = people\n", encoding="utf-8")
+            git("add", people.name)
+            git("commit", "-qm", "start")
+            base = git("rev-parse", "HEAD")
+            people.write_text("result = people[:1]\n", encoding="utf-8")
+            git("commit", "-qam", "regression")
+            for stage in ("impl", "fix"):
+                with self.subTest(stage=stage):
+                    if stage == "fix":
+                        (repo / "note.txt").write_text("pending change\n", encoding="utf-8")
+                    card = ho._build_relay_cmd(REPO_ROOT, root, root / f"01-{stage}-a.md", stage, 2, repo_root=repo)
+                    line, = (line for line in card.splitlines() if "safe_diff.py" in line)
+                    argv = shlex.split(line)
+                    launcher = ho.python_command().split()
+                    self.assertEqual(launcher, argv[:len(launcher)])
+                    args = argv[len(launcher):]
+                    self.assertEqual(
+                        ["-X", "utf8", (SCRIPTS_DIR / "safe_diff.py").as_posix(),
+                         "--repo", repo.as_posix(), "--base", "TASK_START_SHA"], args,
+                    )
+                    args[-1] = base
+                    output = subprocess.check_output(
+                        [sys.executable, "-B", *args],
+                        cwd=repo, env=env, encoding="utf-8",
+                    )
+                    self.assertIn("+result = people[:1]", output)
+                    self.assertIn(f"full={2 if stage == 'fix' else 1} partial=0 not-shown=0", output)
+                    if stage == "fix":
+                        self.assertIn("pending change", output)
+
+    def test_direction_and_permission_wording_in_required_chapters(self) -> None:
+        rules = (REPO_ROOT / "multi-agent.md").read_text(encoding="utf-8")
+        common, relay = rules.split("## 二、", 1)
+        for token in ("联调总轮数不限", "双方一致也要复核方向", "下一步什么结果会改变判断",
+                      "授权内取证和独立工作继续", "未解除的真阻断不自动放行"):
+            self.assertIn(token, common)
+        for token in ("有同类失败就附前稿名或出处", "暂停还须写恢复条件", "继续或暂停的理由"):
+            self.assertIn(token, common)
+        for token in ("仅负责人明确授权的执行方", "提交不含推送", "换人或转发不转移专属授权", "Mode=NON-GIT", "缺基线可验当前行为",
+                      "不代拟相关续修"):
+            self.assertIn(token, relay)
 
     def test_same_card_allocates_at_write_time_even_with_intervening_ideas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

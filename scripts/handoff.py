@@ -785,6 +785,7 @@ def _build_relay_cmd(
             "交给原主写方核实，向负责人汇报，需复核时回给复审方。\n"
             "负责人本轮交办：无\n"
             "负责人转发即同意代拟的交办内容。门禁事项不代拟，转发不算批准，须等负责人明说。\n"
+            "Git 授权不得代拟，换人或转发不转移专属授权。先核对原目标进展，做法存疑先验证关键假设，暂停依赖它的修改。\n"
             f"在 {repo_ref} 只处理未解除的 🔴 阻断项、待决分歧和本轮交办。待拍板事项先等决定，其他能做的先做完。\n"
             f"{boundary}\n"
             "新发现或建议同时写进聊天汇报和下一棒短卡。有新想法随稿简记，无新增不凑稿。"
@@ -825,8 +826,10 @@ def _build_relay_cmd(
     elif reply_stage == "codereview":
         safe_diff_ref = _format_cmd_path((tool_repo_root / "scripts" / "safe_diff.py").as_posix())
         lines.extend([
-            "对照原需求独立复审实际改动，先查最可能推翻结论的反例。一并评估主写方新发现的问题或改动建议。",
-            f"先跑 {python_command()} -X utf8 {safe_diff_ref} --repo {repo_cmd}",
+            "对照原需求核实验收和实际进展，独立复审改动，先查最可能推翻结论的反例。一并评估主写方新发现的问题或改动建议。",
+            "核对范围。任务含提交须用 --base 加任务起点提交号，起点不明先补证。"
+            "仅看未提交部分或无 Git 时才去掉 --base 及其参数。审指定版本见第三章。",
+            f"{python_command()} -X utf8 {safe_diff_ref} --repo {repo_cmd} --base TASK_START_SHA",
             "有截断或遗漏按第三章补看，未核实的范围要明说。",
         ])
     else:
@@ -843,6 +846,7 @@ def _build_relay_cmd(
         ])
     if reply_stage != "discuss":
         lines.extend([
+            "分开判断能否放行和是否沿用当前做法。做法存疑先验证关键假设，不代拟相关续修。",
             "首行三选一：✅ 同意放行 / 🟡 带已知边界放行 / 🔴 暂不放行。",
             "主流程真漏洞或本轮放行关键条件在授权内仍无法核实，标 🔴 并按第一章写四要素。缺证不断言已有漏洞。",
             "未获批的门禁只停受影响步骤，待负责人拍板的事项单列并在聊天里说明。末尾附本轮未验项。",
@@ -1208,6 +1212,8 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
     ]
     if reviewed is not None:
         lines.append(f"[REVIEW-TARGET] {reviewed.name}")
+    if stage in ("impl", "fix"):
+        lines.append("[给出稿方] 任务含提交时在稿中写明任务起点提交号，用它替换卡中 TASK_START_SHA，勿用当前 HEAD 代替。仅未提交或无 Git 则删掉 --base TASK_START_SHA。")
     if written_status == "YES" and text is not None:
         # Keep long lines from pushing the relay card past the output limit.
         body = text.replace("\ufeff", "").strip().splitlines()
@@ -1219,7 +1225,7 @@ def cmd_next(args: argparse.Namespace, tool_repo_root: Path) -> int:
     if stage == "third":
         lines.append("[给出稿方] 标明汇总人，补齐邀请中的焦点、授权、豁免和第三方状态，不代拟交办。")
     if stage in ("review", "codereview"):
-        lines.append("[给出稿方] 只在卡内代拟非门禁交办，没交办就保留“无”。在聊天里说明转发的含义。")
+        lines.append("[给出稿方] 只在卡内代拟非门禁交办，不代拟 Git 授权。做法存疑不代拟相关续修，可交接取证。没交办保留“无”，在聊天里说明转发的含义。")
     lines.extend(["[RELAY-CMD]", relay_cmd])
     if payload is not None and len(payload) > SIZE_WARN_BYTES:
         print(
